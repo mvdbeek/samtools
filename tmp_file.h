@@ -72,6 +72,27 @@ typedef struct {
     size_t groups_written;
 } tmp_file_t;
 
+// Uncompressed size of the blocks a tmp_fifo_t writes.
+#define TMP_FIFO_BLOCK_SIZE 1048576
+
+typedef struct {
+    FILE *fp;
+    char *name;
+    int verbose;
+    uint8_t *in_buf;     // records waiting to be written
+    size_t in_len;
+    size_t in_size;
+    uint8_t *out_buf;    // records read back and not yet returned
+    size_t out_len;
+    size_t out_pos;
+    size_t out_size;
+    uint8_t *comp_buf;
+    size_t comp_size;
+    off_t write_off;
+    off_t read_off;
+    size_t count;        // records added and not yet taken
+} tmp_fifo_t;
+
 
 /*
  * Opens the temp file and initialises memory.
@@ -116,6 +137,37 @@ int tmp_file_read(tmp_file_t *tmp, bam1_t *inbam);
  * Returns 0 on success or EOF on failure.
  */
 int tmp_file_destroy(tmp_file_t *tmp);
+
+
+/*
+ * A first-in first-out store of alignments in a temporary file, for
+ * holding many records that will be read back in the order they were added.
+ * Unlike tmp_file_t, records can be added and taken in any interleaving.
+ */
+
+/*
+ * Opens the fifo file.
+ * Returns 0 on success, a negative number on failure.
+ */
+int tmp_fifo_open(tmp_fifo_t *fifo, char *tmp_name, int verbose);
+
+/*
+ * Adds an alignment to the end of the fifo.
+ * Returns 0 on success, a negative number on failure.
+ */
+int tmp_fifo_push(tmp_fifo_t *fifo, bam1_t *b);
+
+/*
+ * Takes the alignment at the start of the fifo and copies it into b.
+ * Returns 1 on success, 0 if the fifo is empty or a negative number on failure.
+ */
+int tmp_fifo_pop(tmp_fifo_t *fifo, bam1_t *b);
+
+/*
+ * Frees up memory, closes the file and deletes it.
+ * Returns 0 on success or EOF on failure.
+ */
+int tmp_fifo_destroy(tmp_fifo_t *fifo);
 
 #ifdef __cplusplus
 }

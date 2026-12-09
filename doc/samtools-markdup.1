@@ -70,6 +70,8 @@ samtools markdup
 .RB [ --barcode-name ]
 .RB [ --barcode-rgx ]
 .RB [ --use-read-groups ]
+.RB [ --spill-after
+.IR size ]
 .I in.algsort.bam out.bam
 
 .SH DESCRIPTION
@@ -190,6 +192,14 @@ Character to use as separator for the UMI in the read name (default is ':'). If 
 .TP
 .B --use-read-groups
 The @RG tags must now also match to be a duplicate.
+.TP
+.BI "--spill-after " SIZE
+Reads are held in memory until no later read can be a duplicate of them.  In
+a very deep pile this can be millions of reads.  Once the held records use
+more than \fISIZE\fR bytes, further records are written to a temporary file
+(see \fB-T\fR) and read back when they are output; only what is needed to
+mark duplicates stays in memory.  The output is the same whatever the size.
+A suffix K, M or G may be used [1G].
 .TP
 .B --no-PG
 Do not add a PG line to the output file.

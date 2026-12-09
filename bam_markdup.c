@@ -30,6 +30,7 @@ Copyright (c) 2009,2018 The Broad Institute.  MIT license.
 #include <config.h>
 
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -43,7 +44,6 @@ Copyright (c) 2009,2018 The Broad Institute.  MIT license.
 #include "sam_opts.h"
 #include "samtools.h"
 #include "htslib/khash.h"
-#include "htslib/klist.h"
 #include "htslib/kstring.h"
 #include "tmp_file.h"
 #include "bam.h"
@@ -79,6 +79,7 @@ typedef struct {
     int dc;
     int move_umi;
     char umi_sep;
+    int64_t spill_after;
 } md_param_t;
 
 typedef struct {
@@ -93,20 +94,68 @@ typedef struct {
     int8_t orientation;
 } key_data_t;
 
-typedef struct read_queue_s {
-    key_data_t pair_key;
-    key_data_t single_key;
-    bam1_t *b;
-    struct read_queue_s *duplicate;
-    struct read_queue_s *original;
+/* Everything the duplicate decisions need from an examined read, so that its
+   record can be written to a temporary file while it waits in the queue.  The
+   changes to make to the record are held here until it is written out. */
+typedef struct read_state_s {
+    struct read_state_s *duplicate;
+    struct read_state_s *original;
+    char *do_name;      // pending 'do' tag value
+    int64_t score;      // calc_score(), plus the ms tag for paired reads
+    // pair and single keys (see key_data_t), stored without repeating the shared parts
+    hts_pos_t this_coord;
+    hts_pos_t other_coord;
+    hts_pos_t single_coord;
+    int32_t this_ref;
+    int32_t other_ref;
+    int32_t barcode;
+    int32_t read_group;
     int dc;
+    int8_t leftmost;
+    int8_t orientation;
+    int8_t single_orientation;
+    unsigned int in_pair_hash:1;
+    unsigned int in_single_hash:1;
+    unsigned int dup_checked:1;
+    unsigned int paired:1;    // has_mate()
+    unsigned int has_ms:1;
+    unsigned int qcfail:1;
+    unsigned int supp_link:1; // has SA or XA tag or unmapped mate, for -S
+    unsigned int dup:1;       // pending BAM_FDUP
+    unsigned int dt:2;        // pending 'dt' tag value, DT_NONE, DT_LB or DT_SQ
+    char name[];        // read name
+} read_state_t;
+
+/* An entry in the queue of reads waiting to be written.  Excluded reads
+   (secondary, supplementary, unmapped and possibly QC failed) have no state.
+   Excluded reads in the spill file need no entry of their own; they are
+   counted in excl of the entry before them and written out straight after it. */
+typedef struct {
+    bam1_t *b;          // NULL once written to the spill file
+    read_state_t *st;   // NULL for excluded reads
     hts_pos_t pos;
-    int dup_checked;
-    int read_group;
+    int32_t tid;
+    uint32_t excl;      // spilled excluded reads following this one
 } read_queue_t;
 
+/* Circular buffer of read_queue_t, in input order. */
 typedef struct {
-    read_queue_t *p;
+    read_queue_t *r;
+    size_t head;
+    size_t n;
+    size_t size;
+} read_buffer_t;
+
+/* Records past the memory limit go to a first-in first-out temporary file. */
+typedef struct {
+    tmp_fifo_t fifo;
+    int open;
+    size_t mem;         // memory used by the records held in the queue
+    bam1_t *b;          // record read back from the file
+} spill_t;
+
+typedef struct {
+    read_state_t *p;
 } in_hash_t;
 
 typedef struct {
@@ -116,9 +165,8 @@ typedef struct {
 } dup_map_t;
 
 typedef struct {
-    bam1_t *b;
+    read_state_t *s;
     int64_t score;
-    int64_t mate_score;
     long x;
     long y;
     int opt;
@@ -212,7 +260,58 @@ static int key_equal(key_data_t a, key_data_t b) {
 }
 
 
-#define __free_queue_element(p)
+/* The hashes hold pointers to read states; hash and compare their keys. */
+
+static inline key_data_t pair_key_of(const read_state_t *s) {
+    key_data_t key;
+
+    key.single      = 0;
+    key.this_ref    = s->this_ref;
+    key.this_coord  = s->this_coord;
+    key.other_ref   = s->other_ref;
+    key.other_coord = s->other_coord;
+    key.leftmost    = s->leftmost;
+    key.orientation = s->orientation;
+    key.barcode     = s->barcode;
+    key.read_group  = s->read_group;
+
+    return key;
+}
+
+
+static inline key_data_t single_key_of(const read_state_t *s) {
+    key_data_t key;
+
+    key.single      = 1;
+    key.this_ref    = s->this_ref;
+    key.this_coord  = s->single_coord;
+    key.orientation = s->single_orientation;
+    key.barcode     = s->barcode;
+    key.read_group  = s->read_group;
+
+    return key;
+}
+
+
+static inline khint_t pair_hash(in_hash_t a) {
+    return hash_key(pair_key_of(a.p));
+}
+
+
+static inline int pair_equal(in_hash_t a, in_hash_t b) {
+    return key_equal(pair_key_of(a.p), pair_key_of(b.p));
+}
+
+
+static inline khint_t single_hash(in_hash_t a) {
+    return hash_key(single_key_of(a.p));
+}
+
+
+static inline int single_equal(in_hash_t a, in_hash_t b) {
+    return key_equal(single_key_of(a.p), single_key_of(b.p));
+}
+
 
 // Orientations (prime numbers to feed to hashing algorithm)
 #define O_FF 2
@@ -232,8 +331,13 @@ static int key_equal(key_data_t a, key_data_t b) {
 #define MD_MODE_TEMPLATE 0
 #define MD_MODE_SEQUENCE 1
 
-KHASH_INIT(reads, key_data_t, in_hash_t, 1, hash_key, key_equal) // read map hash
-KLIST_INIT(read_queue, read_queue_t, __free_queue_element) // the reads buffer
+// Pending 'dt' tag values
+#define DT_NONE 0
+#define DT_LB 1
+#define DT_SQ 2
+
+KHASH_INIT(pairs, in_hash_t, char, 0, pair_hash, pair_equal) // read map hashes
+KHASH_INIT(singles, in_hash_t, char, 0, single_hash, single_equal)
 KHASH_MAP_INIT_STR(duplicates, dup_map_t) // map of duplicates for supplementary dup id
 KHASH_MAP_INIT_STR(read_groups, int) // read group lookup
 
@@ -256,20 +360,15 @@ static khint32_t do_hash(unsigned char *key, khint32_t len) {
 }
 
 
-/* Get mate score from tag. */
+/* Check that a paired read had a mate score, which new_read_state() added to its score. */
 
-static int64_t get_mate_score(bam1_t *b) {
-    uint8_t *data;
-    int64_t score;
-
-    if ((data = bam_aux_get(b, "ms"))) {
-        score = bam_aux2i(data);
-    } else {
+static int check_mate_score(read_state_t *s) {
+    if (!s->has_ms) {
         print_error("markdup", "error, no ms score tag. Please run samtools fixmate on file first.\n");
         return -1;
     }
 
-    return score;
+    return 0;
 }
 
 
@@ -724,14 +823,14 @@ static int move_umi_to_tag(md_param_t *param, bam1_t *b) {
 
 /* Add the duplicate name to a hash if it does not exist. */
 
-static int add_duplicate(khash_t(duplicates) *d_hash, bam1_t *dupe, char *orig_name, char type, int group) {
+static int add_duplicate(khash_t(duplicates) *d_hash, const char *dupe, char *orig_name, char type, int group) {
     khiter_t d;
     int ret;
 
-    d = kh_get(duplicates, d_hash, bam_get_qname(dupe));
+    d = kh_get(duplicates, d_hash, dupe);
 
     if (d == kh_end(d_hash)) {
-        char *name = strdup(bam_get_qname(dupe));
+        char *name = strdup(dupe);
         if (name) {
             d = kh_put(duplicates, d_hash, name, &ret);
         } else {
@@ -949,14 +1048,10 @@ static int get_coordinates(md_param_t *param, const char *name, int *t_beg, int 
 /* Using the coordinates from the read name, see whether the duplicated read is
    close enough (set by max_dist) to the original to be counted as optical.*/
 
-static int is_optical_duplicate(md_param_t *param, bam1_t *ori, bam1_t *dup, long max_dist, long *warnings) {
+static int is_optical_duplicate(md_param_t *param, const char *original, const char *duplicate, long max_dist, long *warnings) {
     int ret = 0;
-    char *original, *duplicate;
     long ox, oy, dx, dy;
     int o_beg = 0, o_end = 0, d_beg = 0, d_end = 0;
-
-    original  = bam_get_qname(ori);
-    duplicate = bam_get_qname(dup);
 
     if (get_coordinates(param, original, &o_beg, &o_end, &ox, &oy, warnings)) {
         return ret;
@@ -1000,13 +1095,10 @@ static int is_optical_duplicate(md_param_t *param, bam1_t *ori, bam1_t *dup, lon
 
    This function needs the values from the first read to be already calculated. */
 
-static int optical_duplicate_partial(md_param_t *param, const char *name, const int o_beg, const int o_end, const long ox, const long oy, bam1_t *dup, check_t *c, long max_dist, long *warnings) {
+static int optical_duplicate_partial(md_param_t *param, const char *name, const int o_beg, const int o_end, const long ox, const long oy, const char *duplicate, check_t *c, long max_dist, long *warnings) {
     int ret = 0;
-    char *duplicate;
     int d_beg = 0, d_end = 0;
     long dx, dy;
-
-    duplicate = bam_get_qname(dup);
 
     if (get_coordinates(param, duplicate, &d_beg, &d_end, &dx, &dy, warnings)) {
         return ret;
@@ -1048,29 +1140,44 @@ static int optical_duplicate_partial(md_param_t *param, const char *name, const 
 }
 
 
-/* Mark the read as a duplicate and update the duplicate hash (if needed) */
-static int mark_duplicates(md_param_t *param, khash_t(duplicates) *dup_hash, bam1_t *ori, bam1_t *dup,
+/* Set the pending 'do' tag of a duplicate to the name of its original. */
+static int set_original_name(read_state_t *dup, const char *ori_name) {
+    char *name = strdup(ori_name);
+
+    if (!name)
+        return -1;
+
+    free(dup->do_name);
+    dup->do_name = name;
+
+    return 0;
+}
+
+
+/* Mark the read as a duplicate and update the duplicate hash (if needed).
+   The changes to the record are applied by apply_duplicate_marks when it is written. */
+static int mark_duplicates(md_param_t *param, khash_t(duplicates) *dup_hash, read_state_t *ori, read_state_t *dup,
                            int read_group, long *optical, long *warn) {
     char dup_type = 0;
     long incoming_warnings = *warn;
 
-    dup->core.flag |= BAM_FDUP;
+    dup->dup = 1;
 
     if (param->tag) {
-        if (bam_aux_update_str(dup, "do", strlen(bam_get_qname(ori)) + 1, bam_get_qname(ori))) {
+        if (set_original_name(dup, ori->name)) {
             print_error("markdup", "error, unable to append 'do' tag.\n");
             return -1;
         }
     }
 
     if (param->opt_dist) { // mark optical duplicates
-        if (is_optical_duplicate(param, ori, dup, param->opt_dist, warn)) {
-            bam_aux_update_str(dup, "dt", 3, "SQ");
+        if (is_optical_duplicate(param, ori->name, dup->name, param->opt_dist, warn)) {
+            dup->dt = DT_SQ;
             dup_type = 'O';
             (*optical)++;
         } else {
             // not an optical duplicate
-            bam_aux_update_str(dup, "dt", 3, "LB");
+            dup->dt = DT_LB;
         }
     }
 
@@ -1080,14 +1187,14 @@ static int mark_duplicates(md_param_t *param, khash_t(duplicates) *dup_hash, bam
     }
 
     if (param->supp) {
-        if (bam_aux_get(dup, "SA") || (dup->core.flag & BAM_FMUNMAP) || bam_aux_get(dup, "XA")) {
+        if (dup->supp_link) {
             char *original = NULL;
 
             if (param->tag) {
-                original = bam_get_qname(ori);
+                original = ori->name;
             }
 
-            if (add_duplicate(dup_hash, dup, original, dup_type, read_group))
+            if (add_duplicate(dup_hash, dup->name, original, dup_type, read_group))
                 return -1;
         }
     }
@@ -1097,13 +1204,10 @@ static int mark_duplicates(md_param_t *param, khash_t(duplicates) *dup_hash, bam
 
 
 /* If the duplicate type has changed to optical then retag and duplicate hash. */
-static inline int optical_retag(md_param_t *param, khash_t(duplicates) *dup_hash, bam1_t *b, int paired, stats_block_t *stats) {
+static inline int optical_retag(md_param_t *param, khash_t(duplicates) *dup_hash, read_state_t *b, int paired, stats_block_t *stats) {
     int ret = 0;
 
-    if (bam_aux_update_str(b, "dt", 3, "SQ")) {
-        print_error("markdup", "error, unable to update 'dt' tag.\n");
-        ret = -1;
-    }
+    b->dt = DT_SQ;
 
     if (paired) {
         stats->optical++;
@@ -1114,16 +1218,15 @@ static inline int optical_retag(md_param_t *param, khash_t(duplicates) *dup_hash
     if (param->supp) {
         // Change the duplicate type
 
-        if (bam_aux_get(b, "SA") || (b->core.flag & BAM_FMUNMAP)
-            || bam_aux_get(b, "XA")) {
+        if (b->supp_link) {
             khiter_t d;
 
-            d = kh_get(duplicates, dup_hash, bam_get_qname(b));
+            d = kh_get(duplicates, dup_hash, b->name);
 
             if (d == kh_end(dup_hash)) {
                 // error, name should already be in dup hash
                 print_error("markdup", "error, duplicate name %s not found in hash.\n",
-                    bam_get_qname(b));
+                    b->name);
                 ret = -1;
             } else {
                 kh_value(dup_hash, d).type = 'O';
@@ -1152,12 +1255,12 @@ static inline int has_mate(bam1_t *b) {
    pre-calculate any values for use in check_duplicate_chain later.
    Returns 0 on success, >0 on coordinate reading error (program can continue) or
    <0 on an error (program should not continue. */
-static int check_chain_against_original(md_param_t *param, khash_t(duplicates) *dup_hash, read_queue_t *ori,
+static int check_chain_against_original(md_param_t *param, khash_t(duplicates) *dup_hash, read_state_t *ori,
              check_list_t *list, long *warn, stats_block_t *stats) {
 
     int ret = 0, coord_fail = 0;
-    char *ori_name = bam_get_qname(ori->b);
-    read_queue_t *current = ori->duplicate;
+    char *ori_name = ori->name;
+    read_state_t *current = ori->duplicate;
     int t_beg = 0, t_end = 0;
     long x, y;
 
@@ -1185,7 +1288,7 @@ static int check_chain_against_original(md_param_t *param, khash_t(duplicates) *
 
         c = &list->c[list->length];
 
-        c->b = current->b;
+        c->s = current;
         c->x = -1;
         c->y = -1;
         c->beg = 0;
@@ -1193,52 +1296,35 @@ static int check_chain_against_original(md_param_t *param, khash_t(duplicates) *
         c->len = -1;
         c->opt = 0;
         c->score = 0;
-        c->mate_score = 0;
         current->dup_checked = 1;
 
         if (param->tag) {
-            uint8_t *data;
-
             // at this stage all duplicates should have a do tag
-            if ((data = bam_aux_get(current->b, "do")) != NULL) {
+            if (current->do_name) {
                 // see if we need to change the tag
-                char *old_name = bam_aux2Z(data);
-
-                if (old_name) {
-                    if (strcmp(old_name, ori_name) != 0) {
-                        if (bam_aux_update_str(current->b, "do", strlen(ori_name) + 1, (const char *)ori_name)) {
-                            print_error("markdup", "error, unable to update 'do' tag.\n");
-                            ret =  -1;
-                            break;
-                        }
+                if (strcmp(current->do_name, ori_name) != 0) {
+                    if (set_original_name(current, ori_name)) {
+                        print_error("markdup", "error, unable to update 'do' tag.\n");
+                        ret =  -1;
+                        break;
                     }
-                } else {
-                    print_error("markdup", "error, 'do' tag has wrong type for read %s.\n", bam_get_qname(current->b));
-                    ret = -1;
-                    break;
                 }
             }
         }
 
         if (param->opt_dist && !coord_fail) {
-            uint8_t *data;
-            char *dup_type;
             int is_opt = 0;
-            int current_paired = has_mate(current->b);
+            int current_paired = current->paired;
 
-            if ((data = bam_aux_get(current->b, "dt"))) {
-                if ((dup_type = bam_aux2Z(data))) {
-                    if (strcmp(dup_type, "SQ") == 0) {
-                        c->opt = 1;
-                    }
-                }
+            if (current->dt == DT_SQ) {
+                c->opt = 1;
             }
 
             // need to run this to get the duplicates x and y scores
-            is_opt = optical_duplicate_partial(param, ori_name, t_beg, t_end, x, y, current->b, c, param->opt_dist, warn);
+            is_opt = optical_duplicate_partial(param, ori_name, t_beg, t_end, x, y, current->name, c, param->opt_dist, warn);
 
             if (!c->opt && is_opt) {
-                if (optical_retag(param, dup_hash, current->b, current_paired, stats)) {
+                if (optical_retag(param, dup_hash, current, current_paired, stats)) {
                     ret = -1;
                     break;
                 }
@@ -1246,10 +1332,10 @@ static int check_chain_against_original(md_param_t *param, khash_t(duplicates) *
                 c->opt = 1;
             }
 
-            c->score = calc_score(current->b);
+            c->score = current->score; // includes the mate score
 
             if (current_paired) {
-                if ((c->mate_score = get_mate_score(current->b)) == -1) {
+                if (check_mate_score(current) == -1) {
                      print_error("markdup", "error, no ms score tag. Please run samtools fixmate on file first.\n");
                      ret = -1;
                      break;
@@ -1277,7 +1363,7 @@ static int chain_sort(const void *a, const void *b) {
 
     if ((ret = ac->len - bc->len))
         return ret;
-    else if (ac->len > 0 && (ret = memcmp(bam_get_qname(ac->b) + ac->beg, bam_get_qname(bc->b) + bc->beg, ac->len)))
+    else if (ac->len > 0 && (ret = memcmp(ac->s->name + ac->beg, bc->s->name + bc->beg, ac->len)))
         return ret;
 
     return (ac->x - bc->x);
@@ -1294,14 +1380,14 @@ static int check_duplicate_chain(md_param_t *param, khash_t(duplicates) *dup_has
 
     while (curr < list->length - 1) {
         check_t *base = &list->c[curr];
-        char *base_name = bam_get_qname(base->b);
+        char *base_name = base->s->name;
         int end_name_match = curr;
 
         // find the end of the matching name parts
         while (++end_name_match < list->length) {
             check_t *chk = &list->c[end_name_match];
 
-            if ((base->len != chk->len) || (base->len > 0 && memcmp(base_name + base->beg, bam_get_qname(chk->b) + chk->beg, base->len) != 0))
+            if ((base->len != chk->len) || (base->len > 0 && memcmp(base_name + base->beg, chk->s->name + chk->beg, base->len) != 0))
                 break;
         }
 
@@ -1314,7 +1400,7 @@ static int check_duplicate_chain(md_param_t *param, khash_t(duplicates) *dup_has
         while (curr < end_name_match) {
             size_t count = curr;
             check_t *current = &list->c[curr];
-            int current_paired = has_mate(current->b);
+            int current_paired = current->s->paired;
 
             while (++count < end_name_match && (list->c[count].x - current->x <= param->opt_dist)) {
                 // while close enough along the x coordinate
@@ -1336,7 +1422,7 @@ static int check_duplicate_chain(md_param_t *param, khash_t(duplicates) *dup_has
 
                 // optical duplicates
                 int chk_dup = 0;
-                int chk_paired = has_mate(chk->b);
+                int chk_paired = chk->s->paired;
 
                 if (current_paired != chk_paired) {
                     if (!chk_paired) {
@@ -1347,8 +1433,8 @@ static int check_duplicate_chain(md_param_t *param, khash_t(duplicates) *dup_has
                     // do it by scores
                     int64_t cur_score, chk_score;
 
-                    if ((current->b->core.flag & BAM_FQCFAIL) != (chk->b->core.flag & BAM_FQCFAIL)) {
-                        if (current->b->core.flag & BAM_FQCFAIL) {
+                    if (current->s->qcfail != chk->s->qcfail) {
+                        if (current->s->qcfail) {
                             cur_score = 0;
                             chk_score = 1;
                         } else {
@@ -1356,18 +1442,13 @@ static int check_duplicate_chain(md_param_t *param, khash_t(duplicates) *dup_has
                             chk_score = 0;
                         }
                     } else {
+                        // pairs include their mate scores
                         cur_score = current->score;
                         chk_score = chk->score;
-
-                        if (current_paired) {
-                            // they are pairs so add mate scores.
-                            chk_score += chk->mate_score;
-                            cur_score += current->mate_score;
-                        }
                     }
 
                     if (cur_score == chk_score) {
-                        if (strcmp(bam_get_qname(chk->b), bam_get_qname(current->b)) < 0) {
+                        if (strcmp(chk->s->name, current->s->name) < 0) {
                             chk_score++;
                         } else {
                             chk_score--;
@@ -1382,7 +1463,7 @@ static int check_duplicate_chain(md_param_t *param, khash_t(duplicates) *dup_has
                 if (chk_dup) {
                     // the duplicate is the optical duplicate
                     if (!chk->opt) { // only change if not already an optical duplicate
-                        if (optical_retag(param, dup_hash, chk->b, chk_paired, stats)) {
+                        if (optical_retag(param, dup_hash, chk->s, chk_paired, stats)) {
                             ret = -1;
                             goto fail;
                         }
@@ -1391,7 +1472,7 @@ static int check_duplicate_chain(md_param_t *param, khash_t(duplicates) *dup_has
                     }
                 } else {
                     if (!current->opt) {
-                        if (optical_retag(param, dup_hash, current->b, current_paired, stats)) {
+                        if (optical_retag(param, dup_hash, current->s, current_paired, stats)) {
                             ret = -1;
                             goto fail;
                         }
@@ -1412,7 +1493,7 @@ static int check_duplicate_chain(md_param_t *param, khash_t(duplicates) *dup_has
 
 /* Where there is more than one duplicate go down the list and check for optical duplicates and change
    do tags (where used) to point to original (non-duplicate) read. */
-static int find_duplicate_chains(md_param_t *param, read_queue_t *in_read , khash_t(duplicates) *dup_hash, check_list_t *dup_list,
+static int find_duplicate_chains(md_param_t *param, read_state_t *in_read , khash_t(duplicates) *dup_hash, check_list_t *dup_list,
                                 long *warn, stats_block_t *stats) {
     int ret = 0;
 
@@ -1571,8 +1652,8 @@ static void write_json_stats(FILE *fp, const char *offset, const char *group_nam
 
 
 typedef struct {
-    khash_t(reads) *pair_hash;
-    khash_t(reads) *single_hash;
+    khash_t(pairs) *pair_hash;
+    khash_t(singles) *single_hash;
     khash_t(duplicates) *dup_hash;
     khash_t(read_groups) *rg_hash;
 } hash_collection;
@@ -1643,43 +1724,97 @@ static int populate_read_groups_hash(md_param_t *param, bam_hdr_t *header, hash_
 }
 
 
-static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
+/* Store what the duplicate decisions need from an examined read. */
+static read_state_t *new_read_state(md_param_t *param, bam1_t *b, int read_group) {
+    size_t name_len = strlen(bam_get_qname(b)) + 1;
+    read_state_t *st = malloc(offsetof(read_state_t, name) + name_len);
+    uint8_t *data;
+
+    if (!st)
+        return NULL;
+
+    st->in_pair_hash = 0;
+    st->in_single_hash = 0;
+    st->duplicate = NULL;
+    st->original = NULL;
+    st->score = calc_score(b);
+    st->has_ms = 0;
+    st->do_name = NULL;
+    st->dc = 1;
+    st->read_group = read_group;
+    st->dup_checked = 0;
+    st->paired = has_mate(b);
+    st->qcfail = (b->core.flag & BAM_FQCFAIL) != 0;
+    st->supp_link = param->supp && (bam_aux_get(b, "SA") || (b->core.flag & BAM_FMUNMAP)
+                                    || bam_aux_get(b, "XA"));
+    st->dup = 0;
+    st->dt = DT_NONE;
+    memcpy(st->name, bam_get_qname(b), name_len);
+
+    if (st->paired && (data = bam_aux_get(b, "ms"))) {
+        st->score += bam_aux2i(data);
+        st->has_ms = 1;
+    }
+
+    return st;
+}
+
+
+/* Copy the keys made for a read into its state.  The two keys share the
+   reference, barcode and read group. */
+static void set_keys(read_state_t *st, key_data_t *pair_key, key_data_t *single_key) {
+    st->this_ref           = single_key->this_ref;
+    st->barcode            = single_key->barcode;
+    st->single_coord       = single_key->this_coord;
+    st->single_orientation = single_key->orientation;
+
+    if (pair_key) {
+        st->this_coord  = pair_key->this_coord;
+        st->other_ref   = pair_key->other_ref;
+        st->other_coord = pair_key->other_coord;
+        st->leftmost    = pair_key->leftmost;
+        st->orientation = pair_key->orientation;
+    }
+}
+
+
+static int test_for_duplication(md_param_t *param, read_queue_t *queued, bam1_t *b,
             hash_collection *hashes, stats_block_t *stats, warning_t *warnings) {
     khiter_t k;
+    read_state_t *in_read = queued->st;
 
     // look at the pairs first
-    if (has_mate(in_read->b)) {
-        int ret, mate_tmp;
+    if (in_read->paired) {
+        int ret;
         key_data_t pair_key;
         key_data_t single_key;
         in_hash_t *bp;
 
-        if (make_pair_key(param, &pair_key, in_read->b, in_read->read_group, &warnings->bc)) {
+        if (make_pair_key(param, &pair_key, b, in_read->read_group, &warnings->bc)) {
             print_error("markdup", "error, unable to assign pair hash key.\n");
             return 1;
         }
 
-        make_single_key(param, &single_key, in_read->b, in_read->read_group, &warnings->bc);
+        make_single_key(param, &single_key, b, in_read->read_group, &warnings->bc);
 
         stats->pair++;
-        in_read->pos = single_key.this_coord; // cigar/orientation modified pos
+        queued->pos = single_key.this_coord; // cigar/orientation modified pos
+        set_keys(in_read, &pair_key, &single_key);
 
         // put in singles hash for checking against non paired reads
-        k = kh_put(reads, hashes->single_hash, single_key, &ret);
+        k = kh_put(singles, hashes->single_hash, (in_hash_t){in_read}, &ret);
 
         if (ret > 0) { // new
             // add to single duplicate hash
-            bp = &kh_val(hashes->single_hash, k);
-            bp->p = in_read;
-            in_read->single_key = single_key;
+            in_read->in_single_hash = 1;
         } else if (ret == 0) { // exists
             // look at singles only for duplication marking
-            bp = &kh_val(hashes->single_hash, k);
+            bp = &kh_key(hashes->single_hash, k);
 
-            if (!has_mate(bp->p->b)) {
+            if (!bp->p->paired) {
                // singleton will always be marked duplicate even if
                // scores more than one read of the pair
-                bam1_t *dup = bp->p->b;
+                read_state_t *dup = bp->p;
 
                 if (param->check_chain) {
                     in_read->duplicate = bp->p;
@@ -1689,7 +1824,7 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
                 bp->p = in_read;
                 bp->p->dc += 1;
 
-                if (mark_duplicates(param, hashes->dup_hash, bp->p->b, dup, in_read->read_group, &stats->single_optical, &warnings->opt))
+                if (mark_duplicates(param, hashes->dup_hash, bp->p, dup, in_read->read_group, &stats->single_optical, &warnings->opt))
                     return 1;
 
                 stats->single_dup++;
@@ -1700,21 +1835,19 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
         }
 
         // now do the pair
-        k = kh_put(reads, hashes->pair_hash, pair_key, &ret);
+        k = kh_put(pairs, hashes->pair_hash, (in_hash_t){in_read}, &ret);
 
         if (ret > 0) { // new
             // add to the pair hash
-            bp = &kh_val(hashes->pair_hash, k);
-            bp->p = in_read;
-            in_read->pair_key = pair_key;
+            in_read->in_pair_hash = 1;
         } else if (ret == 0) {
             int64_t old_score, new_score, tie_add = 0;
-            bam1_t *dup = NULL;
+            read_state_t *dup = NULL;
 
-            bp = &kh_val(hashes->pair_hash, k);
+            bp = &kh_key(hashes->pair_hash, k);
 
-            if ((bp->p->b->core.flag & BAM_FQCFAIL) != (in_read->b->core.flag & BAM_FQCFAIL)) {
-                if (bp->p->b->core.flag & BAM_FQCFAIL) {
+            if (bp->p->qcfail != in_read->qcfail) {
+                if (bp->p->qcfail) {
                     old_score = 0;
                     new_score = 1;
                 } else {
@@ -1722,18 +1855,19 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
                     new_score = 0;
                 }
             } else {
-                if ((mate_tmp = get_mate_score(bp->p->b)) == -1) {
+                // scores include the mate scores
+                if (check_mate_score(bp->p) == -1) {
                     print_error("markdup", "error, no ms score tag. Please run samtools fixmate on file first.\n");
                     return 1;
                 } else {
-                    old_score = calc_score(bp->p->b) + mate_tmp;
+                    old_score = bp->p->score;
                 }
 
-                if ((mate_tmp = get_mate_score(in_read->b)) == -1) {
+                if (check_mate_score(in_read) == -1) {
                     print_error("markdup", "error, no ms score tag. Please run samtools fixmate on file first.\n");
                     return 1;
                 } else {
-                    new_score = calc_score(in_read->b) + mate_tmp;
+                    new_score = in_read->score;
                 }
             }
 
@@ -1741,7 +1875,7 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
             // and add it to the pair hash, mark the other as duplicate
 
             if (new_score == old_score) {
-                if (strcmp(bam_get_qname(in_read->b), bam_get_qname(bp->p->b)) < 0) {
+                if (strcmp(in_read->name, bp->p->name) < 0) {
                     tie_add = 1;
                 } else {
                     tie_add = -1;
@@ -1749,13 +1883,13 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
             }
 
             if (new_score + tie_add > old_score) { // swap reads
-                dup = bp->p->b;
+                dup = bp->p;
                 in_read->dc += bp->p->dc;
 
                 if (param->check_chain) {
 
                     if (in_read->duplicate) {
-                        read_queue_t *current = in_read->duplicate;
+                        read_state_t *current = in_read->duplicate;
 
                         while (current->duplicate) {
                             current = current->duplicate;
@@ -1774,7 +1908,7 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
                 if (param->check_chain) {
                     if (bp->p->duplicate) {
                         if (in_read->duplicate) {
-                            read_queue_t *current = bp->p->duplicate;
+                            read_state_t *current = bp->p->duplicate;
 
                             while (current->duplicate) {
                                 current = current->duplicate;
@@ -1790,11 +1924,11 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
                     in_read->original = bp->p;
                 }
 
-                dup = in_read->b;
+                dup = in_read;
                 bp->p->dc += 1;
             }
 
-            if (mark_duplicates(param, hashes->dup_hash, bp->p->b, dup, in_read->read_group, &stats->optical, &warnings->opt))
+            if (mark_duplicates(param, hashes->dup_hash, bp->p, dup, in_read->read_group, &stats->optical, &warnings->opt))
                 return 1;
 
             stats->duplicate++;
@@ -1807,21 +1941,20 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
         key_data_t single_key;
         in_hash_t *bp;
 
-        make_single_key(param, &single_key, in_read->b, in_read->read_group, &warnings->bc);
+        make_single_key(param, &single_key, b, in_read->read_group, &warnings->bc);
 
         stats->single++;
-        in_read->pos = single_key.this_coord; // cigar/orientation modified pos
+        queued->pos = single_key.this_coord; // cigar/orientation modified pos
+        set_keys(in_read, NULL, &single_key);
 
-        k = kh_put(reads, hashes->single_hash, single_key, &ret);
+        k = kh_put(singles, hashes->single_hash, (in_hash_t){in_read}, &ret);
 
         if (ret > 0) { // new
-            bp = &kh_val(hashes->single_hash, k);
-            bp->p = in_read;
-            in_read->single_key = single_key;
+            in_read->in_single_hash = 1;
         } else if (ret == 0) { // exists
-            bp = &kh_val(hashes->single_hash, k);
+            bp = &kh_key(hashes->single_hash, k);
 
-            if (has_mate(bp->p->b)) {
+            if (bp->p->paired) {
                 // if matched against one of a pair just mark as duplicate
 
                 if (param->check_chain) {
@@ -1835,20 +1968,20 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
 
                 bp->p->dc += 1;
 
-                if (mark_duplicates(param, hashes->dup_hash, bp->p->b, in_read->b, in_read->read_group, &stats->single_optical, &warnings->opt))
+                if (mark_duplicates(param, hashes->dup_hash, bp->p, in_read, in_read->read_group, &stats->single_optical, &warnings->opt))
                     return 1;
 
             } else {
                 int64_t old_score, new_score;
-                bam1_t *dup = NULL;
+                read_state_t *dup = NULL;
 
-                old_score = calc_score(bp->p->b);
-                new_score = calc_score(in_read->b);
+                old_score = bp->p->score;
+                new_score = in_read->score;
 
                 // choose the highest score as the original, add it
                 // to the single hash and mark the other as duplicate
                 if (new_score > old_score) { // swap reads
-                    dup = bp->p->b;
+                    dup = bp->p;
                     in_read->dc += bp->p->dc;
 
                     if (param->check_chain) {
@@ -1868,10 +2001,10 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
                     }
 
                     bp->p->dc += 1;
-                    dup = in_read->b;
+                    dup = in_read;
                 }
 
-                if (mark_duplicates(param, hashes->dup_hash, bp->p->b, dup, in_read->read_group, &stats->single_optical, &warnings->opt))
+                if (mark_duplicates(param, hashes->dup_hash, bp->p, dup, in_read->read_group, &stats->single_optical, &warnings->opt))
                     return 1;
             }
 
@@ -1886,32 +2019,286 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
 }
 
 
+/* Make the changes the duplicate decisions made on the read to its record. */
+static int apply_duplicate_marks(md_param_t *param, read_state_t *st, bam1_t *b) {
+    if (!st || !st->dup)
+        return 0;
+
+    b->core.flag |= BAM_FDUP;
+
+    // in the order mark_duplicates first adds them
+    if (param->tag && st->do_name) {
+        if (bam_aux_update_str(b, "do", strlen(st->do_name) + 1, st->do_name)) {
+            print_error("markdup", "error, unable to append 'do' tag.\n");
+            return 1;
+        }
+    }
+
+    if (st->dt != DT_NONE) {
+        bam_aux_update_str(b, "dt", 3, st->dt == DT_SQ ? "SQ" : "LB");
+    }
+
+    return 0;
+}
+
+
 static int write_single_read(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp,
-                                read_queue_t *in_read, stats_block_t *stat_array) {
+                                bam1_t *b, int dc, int read_group, stats_block_t *stat_array) {
 
 
-    if (param->dc && !(in_read->b->core.flag & BAM_FDUP)) {
-        bam_aux_update_int(in_read->b, "dc",  in_read->dc);
+    if (param->dc && !(b->core.flag & BAM_FDUP)) {
+        bam_aux_update_int(b, "dc",  dc);
     }
 
     if (param->move_umi) {
-        if (move_umi_to_tag(param, in_read->b) < 0)
+        if (move_umi_to_tag(param, b) < 0)
             return 1;
     }
 
     if (param->supp) {
-        if (tmp_file_write(temp, in_read->b)) {
+        if (tmp_file_write(temp, b)) {
             print_error("markdup", "error, writing temp output failed on final write.\n");
             return 1;
         }
     } else {
-        if (sam_write1(param->out, header, in_read->b) < 0) {
+        if (sam_write1(param->out, header, b) < 0) {
             print_error("markdup", "error, writing output failed on final write.\n");
             return 1;
         }
     }
 
-    stat_array[in_read->read_group].writing++;
+    stat_array[read_group].writing++;
+
+    return 0;
+}
+
+
+/* Look up the read group number of a read, 0 if none. */
+static int get_read_group(md_param_t *param, khash_t(read_groups) *rg_hash, bam1_t *b) {
+    int read_group = 0;
+
+    if (param->read_groups) {
+        uint8_t *data;
+        char *rg;
+
+        if ((data = bam_aux_get(b, "RG"))) {
+            if ((rg = bam_aux2Z(data))) {
+                khiter_t r;
+
+                r = kh_get(read_groups, rg_hash, rg);
+
+                if (r != kh_end(rg_hash)) {
+                    read_group = kh_value(rg_hash, r);
+                }
+            }
+        }
+    }
+
+    return read_group;
+}
+
+
+/* Apply the duplicate decisions (if any) to a record and write it out. */
+static int write_record(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp, read_state_t *st,
+                        bam1_t *b, hash_collection *hashes, stats_block_t *stat_array) {
+    if (apply_duplicate_marks(param, st, b))
+        return 1;
+
+    if (!param->remove_dups || !(b->core.flag & BAM_FDUP)) {
+        if (st) {
+            return write_single_read(param, header, temp, b, st->dc, st->read_group, stat_array);
+        } else {
+            return write_single_read(param, header, temp, b, 1, get_read_group(param, hashes->rg_hash, b), stat_array);
+        }
+    }
+
+    return 0;
+}
+
+
+static read_queue_t *read_buffer_push(read_buffer_t *rb) {
+    if (rb->n == rb->size) {
+        size_t new_size = rb->size ? rb->size * 2 : 1024;
+        read_queue_t *tmp;
+
+        if ((tmp = realloc(rb->r, new_size * sizeof(read_queue_t))) == NULL)
+            return NULL;
+
+        // the buffer is full, so entries before head have wrapped around
+        memcpy(tmp + rb->size, tmp, rb->head * sizeof(read_queue_t));
+        rb->r = tmp;
+        rb->size = new_size;
+    }
+
+    rb->n++;
+
+    return &rb->r[(rb->head + rb->n - 1) % rb->size];
+}
+
+
+static void read_buffer_shift(read_buffer_t *rb) {
+    rb->head = (rb->head + 1) % rb->size;
+    rb->n--;
+}
+
+
+static void free_read_state(read_state_t *st) {
+    if (st) {
+        free(st->do_name);
+        free(st);
+    }
+}
+
+
+/* Keep the record of a newly queued read in memory, or add it to the spill file
+   once the records in memory reach the limit.  Records in memory always come
+   before spilled ones in the queue, so the next spilled record is always the
+   one for the first queued read without a record in memory. */
+static inline int must_spill(md_param_t *param, spill_t *spill, bam1_t *b) {
+    return (spill->open && spill->fifo.count)
+        || (int64_t)(spill->mem + sizeof(bam1_t) + b->m_data) > param->spill_after;
+}
+
+
+static int spill_record(md_param_t *param, spill_t *spill, bam1_t *b) {
+    if (!spill->open) {
+        if (tmp_fifo_open(&spill->fifo, param->prefix, 1)) {
+            print_error("markdup", "error, unable to open spill file %s.\n", param->prefix);
+            return 1;
+        }
+
+        spill->open = 1;
+    }
+
+    if (tmp_fifo_push(&spill->fifo, b)) {
+        print_error("markdup", "error, unable to write to spill file.\n");
+        return 1;
+    }
+
+    return 0;
+}
+
+
+static int hold_record(md_param_t *param, spill_t *spill, read_queue_t *in_read, bam1_t **b) {
+    size_t size = sizeof(bam1_t) + (*b)->m_data;
+
+    if (must_spill(param, spill, *b)) {
+        if (spill_record(param, spill, *b))
+            return 1;
+
+        in_read->b = NULL;
+    } else {
+        in_read->b = *b;
+        spill->mem += size;
+
+        if ((*b = bam_init1()) == NULL) {
+            print_error("markdup", "error, unable to allocate memory for alignment.\n");
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* Queue a read that is excluded from duplicate checking.  It only has to wait
+   for the reads before it, so it is written at once if there are none, and if
+   spilled it is counted against the entry before it instead of taking one. */
+static int queue_excluded(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp, spill_t *spill,
+        read_buffer_t *read_buffer, hash_collection *hashes, bam1_t **b, stats_block_t *stat_array) {
+    read_queue_t *in_read;
+
+    if (read_buffer->n == 0)
+        return write_record(param, header, temp, NULL, *b, hashes, stat_array);
+
+    in_read = &read_buffer->r[(read_buffer->head + read_buffer->n - 1) % read_buffer->size];
+
+    if (must_spill(param, spill, *b) && in_read->excl < UINT32_MAX) {
+        if (spill_record(param, spill, *b))
+            return 1;
+
+        in_read->excl++;
+        return 0;
+    }
+
+    if ((in_read = read_buffer_push(read_buffer)) == NULL) {
+        print_error("markdup", "error, unable to allocate memory for read in queue.\n");
+        return 1;
+    }
+
+    in_read->pos = (*b)->core.pos;
+    in_read->tid = (*b)->core.tid;
+    in_read->b = NULL;
+    in_read->st = NULL;
+    in_read->excl = 0;
+
+    return hold_record(param, spill, in_read, b);
+}
+
+
+/* Write out the read at the head of the queue and remove it. */
+static int write_queue_head(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp, spill_t *spill,
+        read_buffer_t *read_buffer, hash_collection *hashes, check_list_t *dup_list,
+        stats_block_t *stat_array, warning_t *warnings) {
+    khiter_t k;
+    read_queue_t *in_read = &read_buffer->r[read_buffer->head];
+    read_state_t *st = in_read->st;
+    bam1_t *b = in_read->b;
+
+    if (param->check_chain && st && !st->dup_checked && (st->original || st->duplicate)) {
+        if (find_duplicate_chains(param, st, hashes->dup_hash, dup_list, &warnings->opt, stat_array)) {
+            print_error("markdup", "error, duplicate checking failed.\n");
+            return 1;
+        }
+    }
+
+    if (!b) {
+        if (tmp_fifo_pop(&spill->fifo, spill->b) != 1) {
+            print_error("markdup", "error, unable to read from spill file.\n");
+            return 1;
+        }
+
+        b = spill->b;
+    }
+
+    if (write_record(param, header, temp, st, b, hashes, stat_array))
+        return 1;
+
+    // the excluded reads that were spilled after it
+    while (in_read->excl) {
+        if (tmp_fifo_pop(&spill->fifo, spill->b) != 1) {
+            print_error("markdup", "error, unable to read from spill file.\n");
+            return 1;
+        }
+
+        if (write_record(param, header, temp, NULL, spill->b, hashes, stat_array))
+            return 1;
+
+        in_read->excl--;
+    }
+
+    if (st) {
+        // remove from hash
+        // (the entry found may now point to a better read with the same key)
+        if (st->in_pair_hash) {
+            k = kh_get(pairs, hashes->pair_hash, (in_hash_t){st});
+            kh_del(pairs, hashes->pair_hash, k);
+        }
+
+        if (st->in_single_hash) {
+            k = kh_get(singles, hashes->single_hash, (in_hash_t){st});
+            kh_del(singles, hashes->single_hash, k);
+        }
+
+        free_read_state(st);
+    }
+
+    if (in_read->b) {
+        spill->mem -= sizeof(bam1_t) + in_read->b->m_data;
+        bam_destroy1(in_read->b);
+    }
+
+    read_buffer_shift(read_buffer);
 
     return 0;
 }
@@ -1921,51 +2308,24 @@ static int write_single_read(md_param_t *param, bam_hdr_t *header, tmp_file_t *t
    read (left hand pos plus length) and so passed the possibility of being a duplicate it gets
    written out and removed from memory. */
 
-static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp,
-        position_t *positions, klist_t(read_queue) *read_buffer,
+static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp, spill_t *spill,
+        position_t *positions, read_buffer_t *read_buffer,
         hash_collection *hashes, check_list_t *dup_list,
         stats_block_t *stat_array, warning_t *warnings) {
-    khiter_t k;
-    kliter_t(read_queue) *rq;
     read_queue_t *in_read;
 
-    rq = kl_begin(read_buffer);
-    while (rq != kl_end(read_buffer)) {
-        in_read = &kl_val(rq);
+    while (read_buffer->n) {
+        in_read = &read_buffer->r[read_buffer->head];
 
         /* keep a moving window of reads based on coordinates and max read length.  Any unaligned reads
            should just be written as they cannot be matched as duplicates. */
         if (in_read->pos + param->max_length > positions->prev_coord &&
-            in_read->b->core.tid == positions->prev_tid && (positions->prev_tid != -1 || positions->prev_coord != -1)) {
+            in_read->tid == positions->prev_tid && (positions->prev_tid != -1 || positions->prev_coord != -1)) {
             break;
         }
 
-        if (param->check_chain && !in_read->dup_checked && (in_read->original || in_read->duplicate)) {
-            if (find_duplicate_chains(param, in_read, hashes->dup_hash, dup_list, &warnings->opt, stat_array)) {
-                print_error("markdup", "error, duplicate checking failed.\n");
-                return 1;
-            }
-        }
-
-        if (!param->remove_dups || !(in_read->b->core.flag & BAM_FDUP)) {
-            if (write_single_read(param, header, temp, in_read, stat_array))
-                return 1;
-        }
-
-        // remove from hash
-        if (in_read->pair_key.single == 0) {
-            k = kh_get(reads, hashes->pair_hash, in_read->pair_key);
-            kh_del(reads, hashes->pair_hash, k);
-        }
-
-        if (in_read->single_key.single == 1) {
-            k = kh_get(reads, hashes->single_hash, in_read->single_key);
-            kh_del(reads, hashes->single_hash, k);
-        }
-
-        kl_shift(read_queue, read_buffer, NULL);
-        bam_destroy1(in_read->b);
-        rq = kl_begin(read_buffer);
+        if (write_queue_head(param, header, temp, spill, read_buffer, hashes, dup_list, stat_array, warnings))
+            return 1;
     }
 
     return 0;
@@ -1974,35 +2334,14 @@ static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_fi
 
 /* this writes out any remaining reads once the end of the bam file has been reached. */
 
-static int write_out_end_of_list(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp,
-        klist_t(read_queue) *read_buffer, hash_collection *hashes, check_list_t *dup_list,
+static int write_out_end_of_list(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp, spill_t *spill,
+        read_buffer_t *read_buffer, hash_collection *hashes, check_list_t *dup_list,
         stats_block_t *stat_array, warning_t *warnings) {
 
-    kliter_t(read_queue) *rq;
-    read_queue_t *in_read;
-
      // write out the end of the list
-    rq = kl_begin(read_buffer);
-    while (rq != kl_end(read_buffer)) {
-        in_read = &kl_val(rq);
-
-        if (bam_get_qname(in_read->b)) { // last entry will be blank
-            if (param->check_chain && !in_read->dup_checked && (in_read->original || in_read->duplicate)) {
-                if (find_duplicate_chains(param, in_read, hashes->dup_hash, dup_list, &warnings->opt, stat_array)) {
-                    print_error("markdup", "error, duplicate checking failed.\n");
-                    return 1;
-                }
-            }
-
-            if (!param->remove_dups || !(in_read->b->core.flag & BAM_FDUP)) {
-                if (write_single_read(param, header, temp, in_read, stat_array))
-                    return 1;
-            }
-        }
-
-        kl_shift(read_queue, read_buffer, NULL);
-        bam_destroy1(in_read->b);
-        rq = kl_begin(read_buffer);
+    while (read_buffer->n) {
+        if (write_queue_head(param, header, temp, spill, read_buffer, hashes, dup_list, stat_array, warnings))
+            return 1;
     }
 
     return 0;
@@ -2189,13 +2528,14 @@ static void do_stats(md_param_t *param, bam_hdr_t *header, stats_block_t *stat_a
 static int bam_mark_duplicates(md_param_t *param) {
     bam_hdr_t *header = NULL;
     khiter_t k;
-    klist_t(read_queue) *read_buffer = kl_init(read_queue);
-    kliter_t(read_queue) *rq;
+    read_buffer_t read_buffer = {NULL, 0, 0, 0};
+    spill_t spill;
+    bam1_t *b = NULL;
     position_t positions = {0, 0};
     read_queue_t *in_read;
     int ret;
     stats_block_t *stats, *stat_array = NULL;
-    int num_groups = 0;
+    int num_groups = 0, read_group;
     warning_t warnings = {0, 0};
     tmp_file_t temp;
     char *idx_fn = NULL;
@@ -2203,13 +2543,14 @@ static int bam_mark_duplicates(md_param_t *param) {
     check_list_t dup_list = {NULL, 0, 0};
     hash_collection hashes;
 
-    hashes.pair_hash    = kh_init(reads);
-    hashes.single_hash  = kh_init(reads);
+    memset(&spill, 0, sizeof(spill));
+    hashes.pair_hash    = kh_init(pairs);
+    hashes.single_hash  = kh_init(singles);
     hashes.dup_hash     = kh_init(duplicates);
     hashes.rg_hash      = kh_init(read_groups);
 
 
-    if (!hashes.pair_hash || !hashes.single_hash || !read_buffer || !hashes.dup_hash || !hashes.rg_hash) {
+    if (!hashes.pair_hash || !hashes.single_hash || !hashes.dup_hash || !hashes.rg_hash) {
         print_error("markdup", "error, unable to allocate memory to initialise structures.\n");
         goto fail;
     }
@@ -2256,13 +2597,6 @@ static int bam_mark_duplicates(md_param_t *param) {
         goto fail;
     }
 
-    // get the buffer going
-    in_read = kl_pushp(read_queue, read_buffer);
-    if (!in_read) {
-        print_error("markdup", "error, unable to allocate memory to hold reads.\n");
-        goto fail;
-    }
-
     // handling supplementary reads needs a temporary file
     if (param->supp) {
         if (tmp_file_open_write(&temp, param->prefix, 1)) {
@@ -2271,7 +2605,7 @@ static int bam_mark_duplicates(md_param_t *param) {
         }
     }
 
-    if ((in_read->b = bam_init1()) == NULL) {
+    if ((b = bam_init1()) == NULL || (spill.b = bam_init1()) == NULL) {
         print_error("markdup", "error, unable to allocate memory for alignment.\n");
         goto fail;
     }
@@ -2289,58 +2623,35 @@ static int bam_mark_duplicates(md_param_t *param) {
         }
     }
 
-    while ((ret = sam_read1(param->in, header, in_read->b)) >= 0) {
+    while ((ret = sam_read1(param->in, header, b)) >= 0) {
 
         // do some basic coordinate order checks
-        if (in_read->b->core.tid >= 0) { // -1 for unmapped reads
-            if (in_read->b->core.tid < positions.prev_tid ||
-               ((in_read->b->core.tid == positions.prev_tid) && (in_read->b->core.pos < positions.prev_coord))) {
+        if (b->core.tid >= 0) { // -1 for unmapped reads
+            if (b->core.tid < positions.prev_tid ||
+               ((b->core.tid == positions.prev_tid) && (b->core.pos < positions.prev_coord))) {
                 print_error("markdup", "error, not in coordinate sorted order.\n");
                 goto fail;
             }
         }
 
-        positions.prev_coord = in_read->pos = in_read->b->core.pos;
-        positions.prev_tid   =  in_read->b->core.tid;
-        in_read->pair_key.single   = 1;
-        in_read->single_key.single = 0;
-        in_read->duplicate = NULL;
-        in_read->original = NULL;
-        in_read->dup_checked = 0;
-        in_read->read_group = 0;
-        in_read->dc = 1;
+        positions.prev_coord = b->core.pos;
+        positions.prev_tid   = b->core.tid;
+        read_group = get_read_group(param, hashes.rg_hash, b);
 
-        if (param->read_groups) {
-            uint8_t *data;
-            char *rg;
-
-            if ((data = bam_aux_get(in_read->b, "RG"))) {
-                if ((rg = bam_aux2Z(data))) {
-                    khiter_t r;
-
-                    r = kh_get(read_groups, hashes.rg_hash, rg);
-
-                    if (r != kh_end(hashes.rg_hash)) {
-                        in_read->read_group = kh_value(hashes.rg_hash, r);
-                    }
-                }
-            }
-        }
-
-        stats = stat_array + in_read->read_group;
+        stats = stat_array + read_group;
         stats->reading++;
 
-        if (param->clear && (in_read->b->core.flag & BAM_FDUP)) {
+        if (param->clear && (b->core.flag & BAM_FDUP)) {
             uint8_t *data;
 
-            in_read->b->core.flag ^= BAM_FDUP;
+            b->core.flag ^= BAM_FDUP;
 
-            if ((data = bam_aux_get(in_read->b, "dt")) != NULL) {
-                bam_aux_del(in_read->b, data);
+            if ((data = bam_aux_get(b, "dt")) != NULL) {
+                bam_aux_del(b, data);
             }
 
-            if ((data = bam_aux_get(in_read->b, "do")) != NULL) {
-                bam_aux_del(in_read->b, data);
+            if ((data = bam_aux_get(b, "do")) != NULL) {
+                bam_aux_del(b, data);
             }
         }
 
@@ -2351,32 +2662,41 @@ static int bam_mark_duplicates(md_param_t *param) {
         }
 
         // read must not be secondary, supplementary, unmapped or (possibly) failed QC
-        if (!(in_read->b->core.flag & exclude)) {
+        if (!(b->core.flag & exclude)) {
             stats->examined++;
-            if (test_for_duplication(param, in_read, &hashes, stats, &warnings))
+
+            if ((in_read = read_buffer_push(&read_buffer)) == NULL) {
+                print_error("markdup", "error, unable to allocate memory for read in queue.\n");
+                goto fail;
+            }
+
+            in_read->pos = b->core.pos;
+            in_read->tid = b->core.tid;
+            in_read->b = NULL;
+            in_read->excl = 0;
+
+            if ((in_read->st = new_read_state(param, b, read_group)) == NULL) {
+                print_error("markdup", "error, unable to allocate memory for read state.\n");
+                goto fail;
+            }
+
+            if (test_for_duplication(param, in_read, b, &hashes, stats, &warnings))
                 goto fail;
 
+            if (hold_record(param, &spill, in_read, &b))
+                goto fail;
         } else {
             stats->excluded++;
+
+            if (queue_excluded(param, header, &temp, &spill, &read_buffer, &hashes, &b, stat_array))
+                goto fail;
         }
 
         // loop through the stored reads and write out those we
         // no longer need
-        if (write_out_of_scope_reads(param, header, &temp, &positions, read_buffer,
+        if (write_out_of_scope_reads(param, header, &temp, &spill, &positions, &read_buffer,
                 &hashes, &dup_list, stat_array, &warnings))
             goto fail;
-
-        // set the next one up for reading
-        in_read = kl_pushp(read_queue, read_buffer);
-        if (!in_read) {
-            print_error("markdup", "error, unable to allocate memory for read in queue.\n");
-            goto fail;
-        }
-
-        if ((in_read->b = bam_init1()) == NULL) {
-            print_error("markdup", "error, unable to allocate memory for alignment.\n");
-            goto fail;
-        }
     }
 
     if (ret < -1) {
@@ -2385,7 +2705,7 @@ static int bam_mark_duplicates(md_param_t *param) {
     }
 
     // write out the end of the list
-    if (write_out_end_of_list(param, header, &temp, read_buffer, &hashes, &dup_list, stat_array, &warnings))
+    if (write_out_end_of_list(param, header, &temp, &spill, &read_buffer, &hashes, &dup_list, stat_array, &warnings))
         goto fail;
 
     if (param->supp) {
@@ -2427,11 +2747,16 @@ static int bam_mark_duplicates(md_param_t *param) {
     if (param->check_chain && (param->tag || param->opt_dist))
         free(dup_list.c);
 
+    if (spill.open)
+        tmp_fifo_destroy(&spill.fifo);
+
+    bam_destroy1(spill.b);
+    bam_destroy1(b);
+    free(read_buffer.r);
     free(idx_fn);
     free(stat_array);
-    kh_destroy(reads, hashes.pair_hash);
-    kh_destroy(reads, hashes.single_hash);
-    kl_destroy(read_queue, read_buffer);
+    kh_destroy(pairs, hashes.pair_hash);
+    kh_destroy(singles, hashes.single_hash);
     kh_destroy(duplicates, hashes.dup_hash);
     kh_destroy(read_groups, hashes.rg_hash);
     sam_hdr_destroy(header);
@@ -2439,9 +2764,20 @@ static int bam_mark_duplicates(md_param_t *param) {
     return 0;
 
  fail:
-    for (rq = kl_begin(read_buffer); rq != kl_end(read_buffer); rq = kl_next(rq))
-        bam_destroy1(kl_val(rq).b);
-    kl_destroy(read_queue, read_buffer);
+    while (read_buffer.n) {
+        in_read = &read_buffer.r[read_buffer.head];
+        bam_destroy1(in_read->b);
+        free_read_state(in_read->st);
+        read_buffer_shift(&read_buffer);
+    }
+
+    free(read_buffer.r);
+
+    if (spill.open)
+        tmp_fifo_destroy(&spill.fifo);
+
+    bam_destroy1(spill.b);
+    bam_destroy1(b);
 
     for (k = kh_begin(hashes.dup_hash); k != kh_end(hashes.dup_hash); ++k) {
         if (kh_exist(hashes.dup_hash, k)) {
@@ -2456,8 +2792,8 @@ static int bam_mark_duplicates(md_param_t *param) {
 
     free(idx_fn);
     free(stat_array);
-    kh_destroy(reads, hashes.pair_hash);
-    kh_destroy(reads, hashes.single_hash);
+    kh_destroy(pairs, hashes.pair_hash);
+    kh_destroy(singles, hashes.single_hash);
     sam_hdr_destroy(header);
     return 1;
 }
@@ -2495,6 +2831,8 @@ static int markdup_usage(void) {
     fprintf(stderr, "  -t                 Mark primary duplicates with the name of the original in a \'do\' tag."
                                         " Mainly for information and debugging.\n");
     fprintf(stderr, "  --duplicate-count  Record the original primary read duplication count(include itself) in a \'dc\' tag.\n");
+    fprintf(stderr, "  --spill-after SIZE Write reads waiting for duplicate decisions to a temporary file\n"
+                    "                     once they use more than SIZE bytes (k/M/G suffix) [1G].\n");
 
     sam_global_opt_help(stderr, "-.O..@..");
 
@@ -2516,7 +2854,8 @@ int bam_markdup(int argc, char **argv) {
     char *regex = NULL, *bc_regex = NULL;
     char *regex_order = "txy";
     md_param_t param = {NULL, NULL, NULL, 0, 300, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        1, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, 0, 0, 0, 0, ':'};
+                        1, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, 0, 0, 0, 0, ':',
+                        (int64_t)1 << 30};
 
     static const struct option lopts[] = {
         SAM_OPT_GLOBAL_OPTIONS('-', 0, 'O', 0, 0, '@'),
@@ -2534,6 +2873,7 @@ int bam_markdup(int argc, char **argv) {
         {"duplicate-count", no_argument, NULL, 1011},
         {"move-umi-to-tag", no_argument, NULL, 1012},
         {"umi-separator", required_argument, NULL, 1013},
+        {"spill-after", required_argument, NULL, 1014},
         {NULL, 0, NULL, 0}
     };
 
@@ -2573,6 +2913,18 @@ int bam_markdup(int argc, char **argv) {
             case 1011: param.dc = 1; break;
             case 1012: param.move_umi = 1; break;
             case 1013: param.umi_sep = optarg[0]; break;
+            case 1014: {
+                char *q;
+                param.spill_after = strtoll(optarg, &q, 0);
+                if (*q == 'k' || *q == 'K') param.spill_after <<= 10;
+                else if (*q == 'm' || *q == 'M') param.spill_after <<= 20;
+                else if (*q == 'g' || *q == 'G') param.spill_after <<= 30;
+                if (q == optarg || param.spill_after < 0) {
+                    print_error("markdup", "error, invalid --spill-after size '%s'.\n", optarg);
+                    return markdup_usage();
+                }
+                break;
+            }
             default: if (parse_sam_global_opt(c, optarg, lopts, &ga) == 0) break;
             /* else fall-through */
             case '?': return markdup_usage();

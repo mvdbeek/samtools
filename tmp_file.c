@@ -84,39 +84,34 @@ static int tmp_file_init(tmp_file_t *tmp, int verbose) {
 
 
 /*
- * Opens the temp file and initialises memory.
- * Verbose mode prints out error messages to stderr.
+ * Creates a uniquely named file from tmp_name, opens it for reading and
+ * writing and (where possible) unlinks it so it is deleted when closed.
  * Returns 0 on success, a negative number on failure.
  */
-int tmp_file_open_write(tmp_file_t *tmp, char *tmp_name, int verbose) {
-    int ret;
+static int tmp_file_create(char *tmp_name, char **name, FILE **fp, int verbose) {
     unsigned int count = 1;
     const unsigned int max_count = 100000; // more tries than this then something else is wrong
     int fd;
 
-    if ((ret = tmp_file_init(tmp, verbose))) {
-        return ret;
-    }
-
     // make space to write extended file name
-    if ((tmp->name = malloc(strlen(tmp_name) + 7)) == NULL) {
-        tmp_print_error(tmp, "[tmp_file] Error: unable to allocate memory for %s.\n", tmp_name);
+    if ((*name = malloc(strlen(tmp_name) + 7)) == NULL) {
+        if (verbose) fprintf(stderr, "[tmp_file] Error: unable to allocate memory for %s.\n", tmp_name);
         return TMP_SAM_MEM_ERROR;
     }
 
     // make sure temp file has a unique name
     while (count < max_count) {
-        sprintf(tmp->name, "%s.%d", tmp_name, count);
+        sprintf(*name, "%s.%d", tmp_name, count);
 
 
         #ifdef _WIN32
-        if ((fd = _open(tmp->name, O_RDWR|O_CREAT|O_EXCL|O_BINARY|O_TEMPORARY, 0600)) == -1) {
+        if ((fd = _open(*name, O_RDWR|O_CREAT|O_EXCL|O_BINARY|O_TEMPORARY, 0600)) == -1) {
         #else
-        if ((fd = open(tmp->name, O_RDWR|O_CREAT|O_EXCL, 0600)) == -1) {
+        if ((fd = open(*name, O_RDWR|O_CREAT|O_EXCL, 0600)) == -1) {
         #endif /* _WIN32 */
 
             if (errno != EEXIST) {
-                tmp_print_error(tmp, "[tmp_file] Error: unable to create tmp file %s.\n", tmp->name);
+                if (verbose) fprintf(stderr, "[tmp_file] Error: unable to create tmp file %s.\n", *name);
                 return TMP_SAM_FILE_ERROR;
             }
 
@@ -128,20 +123,36 @@ int tmp_file_open_write(tmp_file_t *tmp, char *tmp_name, int verbose) {
     }
 
     if (count >= max_count) {
-        tmp_print_error(tmp, "[tmp_file] Error: unable to create unique temp file.\n");
+        if (verbose) fprintf(stderr, "[tmp_file] Error: unable to create unique temp file.\n");
         return TMP_SAM_FILE_ERROR;
     }
 
-    if ((tmp->fp = fdopen(fd, "w+b")) == NULL) {
-        tmp_print_error(tmp, "[tmp_file] Error: unable to open write file %s.\n", tmp->name);
+    if ((*fp = fdopen(fd, "w+b")) == NULL) {
+        if (verbose) fprintf(stderr, "[tmp_file] Error: unable to open write file %s.\n", *name);
         return TMP_SAM_FILE_ERROR;
     }
 
     #ifndef _WIN32
-    unlink(tmp->name); // should auto delete when closed on linux
+    unlink(*name); // should auto delete when closed on linux
     #endif
 
     return TMP_SAM_OK;
+}
+
+
+/*
+ * Opens the temp file and initialises memory.
+ * Verbose mode prints out error messages to stderr.
+ * Returns 0 on success, a negative number on failure.
+ */
+int tmp_file_open_write(tmp_file_t *tmp, char *tmp_name, int verbose) {
+    int ret;
+
+    if ((ret = tmp_file_init(tmp, verbose))) {
+        return ret;
+    }
+
+    return tmp_file_create(tmp_name, &tmp->name, &tmp->fp, verbose);
 }
 
 
@@ -434,6 +445,246 @@ int tmp_file_destroy(tmp_file_t *tmp) {
     free(tmp->comp_buffer);
     free(tmp->name);
     free(tmp->dict);
+
+    return ret;
+}
+
+
+/*
+ * First-in first-out store of alignments.
+ *
+ * Records are appended to an input buffer.  Once it holds TMP_FIFO_BLOCK_SIZE
+ * bytes it is compressed as one independent LZ4 block and written at the end
+ * of the file.  Reading takes blocks back from the file in the same order, and
+ * once the file is exhausted takes the records still in the input buffer, so a
+ * FIFO that drains before a block fills never touches the disk.  When every
+ * block has been read back the file is reused from the start.
+ *
+ * On disk each block is a uint32_t raw size, a uint32_t compressed size and
+ * the compressed data.  Each record is its bam1_core_t, its l_data and its
+ * data.
+ */
+
+/*
+ * Opens the fifo file and initialises memory.
+ * Returns 0 on success, a negative number on failure.
+ */
+int tmp_fifo_open(tmp_fifo_t *fifo, char *tmp_name, int verbose) {
+    memset(fifo, 0, sizeof(*fifo));
+    fifo->verbose = verbose;
+
+    return tmp_file_create(tmp_name, &fifo->name, &fifo->fp, verbose);
+}
+
+
+static int tmp_fifo_grow(uint8_t **buf, size_t *size, size_t needed) {
+    uint8_t *tmp;
+    size_t new_size = *size ? *size : TMP_FIFO_BLOCK_SIZE;
+
+    while (new_size < needed)
+        new_size *= 2;
+
+    if (new_size == *size)
+        return TMP_SAM_OK;
+
+    if ((tmp = realloc(*buf, new_size)) == NULL)
+        return TMP_SAM_MEM_ERROR;
+
+    *buf = tmp;
+    *size = new_size;
+
+    return TMP_SAM_OK;
+}
+
+
+/*
+ * Compresses the input buffer and appends it to the file.
+ * Returns 0 on success, a negative number on failure.
+ */
+static int tmp_fifo_write_block(tmp_fifo_t *fifo) {
+    uint32_t sizes[2];
+    int comp_size, bound = LZ4_compressBound(fifo->in_len);
+
+    if (bound <= 0 || tmp_fifo_grow(&fifo->comp_buf, &fifo->comp_size, bound)) {
+        if (fifo->verbose) fprintf(stderr, "[tmp_file] Error: unable to allocate fifo compression buffer.\n");
+        return TMP_SAM_MEM_ERROR;
+    }
+
+    comp_size = LZ4_compress_default((const char *)fifo->in_buf, (char *)fifo->comp_buf,
+                                     fifo->in_len, fifo->comp_size);
+
+    if (comp_size <= 0) {
+        if (fifo->verbose) fprintf(stderr, "[tmp_file] Error: fifo compression failed.\n");
+        return TMP_SAM_LZ4_ERROR;
+    }
+
+    sizes[0] = fifo->in_len;
+    sizes[1] = comp_size;
+
+    if (fseeko(fifo->fp, fifo->write_off, SEEK_SET)
+        || fwrite(sizes, sizeof(sizes), 1, fifo->fp) < 1
+        || fwrite(fifo->comp_buf, 1, comp_size, fifo->fp) < (size_t)comp_size) {
+        if (fifo->verbose) fprintf(stderr, "[tmp_file] Error: fifo write failed on %s.\n", fifo->name);
+        return TMP_SAM_FILE_ERROR;
+    }
+
+    fifo->write_off += sizeof(sizes) + comp_size;
+    fifo->in_len = 0;
+
+    return TMP_SAM_OK;
+}
+
+
+/*
+ * Reads the next block from the file into the output buffer.
+ * Returns 0 on success, a negative number on failure.
+ */
+static int tmp_fifo_read_block(tmp_fifo_t *fifo) {
+    uint32_t sizes[2];
+
+    if (fseeko(fifo->fp, fifo->read_off, SEEK_SET)
+        || fread(sizes, sizeof(sizes), 1, fifo->fp) < 1) {
+        if (fifo->verbose) fprintf(stderr, "[tmp_file] Error: fifo read failed on %s.\n", fifo->name);
+        return TMP_SAM_FILE_ERROR;
+    }
+
+    if (tmp_fifo_grow(&fifo->comp_buf, &fifo->comp_size, sizes[1])
+        || tmp_fifo_grow(&fifo->out_buf, &fifo->out_size, sizes[0])) {
+        if (fifo->verbose) fprintf(stderr, "[tmp_file] Error: unable to allocate fifo read buffers.\n");
+        return TMP_SAM_MEM_ERROR;
+    }
+
+    if (fread(fifo->comp_buf, 1, sizes[1], fifo->fp) < sizes[1]) {
+        if (fifo->verbose) fprintf(stderr, "[tmp_file] Error: fifo read failed on %s.\n", fifo->name);
+        return TMP_SAM_FILE_ERROR;
+    }
+
+    if (LZ4_decompress_safe((const char *)fifo->comp_buf, (char *)fifo->out_buf, sizes[1], sizes[0]) != (int)sizes[0]) {
+        if (fifo->verbose) fprintf(stderr, "[tmp_file] Error: fifo decompression failed.\n");
+        return TMP_SAM_LZ4_ERROR;
+    }
+
+    fifo->read_off += sizeof(sizes) + sizes[1];
+    fifo->out_len = sizes[0];
+
+    return TMP_SAM_OK;
+}
+
+
+/*
+ * Adds an alignment to the end of the fifo.
+ * Returns 0 on success, a negative number on failure.
+ */
+int tmp_fifo_push(tmp_fifo_t *fifo, bam1_t *b) {
+    size_t rec_size = sizeof(bam1_core_t) + sizeof(int32_t) + b->l_data;
+    int32_t l_data = b->l_data;
+    uint8_t *p;
+
+    if (tmp_fifo_grow(&fifo->in_buf, &fifo->in_size, fifo->in_len + rec_size)) {
+        if (fifo->verbose) fprintf(stderr, "[tmp_file] Error: unable to allocate fifo buffer.\n");
+        return TMP_SAM_MEM_ERROR;
+    }
+
+    p = fifo->in_buf + fifo->in_len;
+    memcpy(p, &b->core, sizeof(bam1_core_t));
+    p += sizeof(bam1_core_t);
+    memcpy(p, &l_data, sizeof(int32_t));
+    p += sizeof(int32_t);
+    memcpy(p, b->data, b->l_data);
+
+    fifo->in_len += rec_size;
+    fifo->count++;
+
+    if (fifo->in_len >= TMP_FIFO_BLOCK_SIZE)
+        return tmp_fifo_write_block(fifo);
+
+    return TMP_SAM_OK;
+}
+
+
+/*
+ * Takes the alignment at the start of the fifo and copies it into b.
+ * Returns 1 on success, 0 if the fifo is empty or a negative number on failure.
+ */
+int tmp_fifo_pop(tmp_fifo_t *fifo, bam1_t *b) {
+    int32_t l_data;
+    uint8_t *p;
+    int ret;
+
+    if (fifo->count == 0)
+        return 0;
+
+    if (fifo->out_pos == fifo->out_len) {
+        if (fifo->read_off < fifo->write_off) {
+            if ((ret = tmp_fifo_read_block(fifo)))
+                return ret;
+        } else {
+            // nothing left in the file, take the records not yet written
+            uint8_t *tmp_buf = fifo->out_buf;
+            size_t tmp_size = fifo->out_size;
+
+            fifo->out_buf = fifo->in_buf;
+            fifo->out_size = fifo->in_size;
+            fifo->out_len = fifo->in_len;
+            fifo->in_buf = tmp_buf;
+            fifo->in_size = tmp_size;
+            fifo->in_len = 0;
+        }
+
+        fifo->out_pos = 0;
+
+        if (fifo->read_off == fifo->write_off) {
+            // every block has been read back, so reuse the file
+            fifo->read_off = fifo->write_off = 0;
+        }
+    }
+
+    p = fifo->out_buf + fifo->out_pos;
+    memcpy(&b->core, p, sizeof(bam1_core_t));
+    p += sizeof(bam1_core_t);
+    memcpy(&l_data, p, sizeof(int32_t));
+    p += sizeof(int32_t);
+
+    if ((uint32_t)l_data > b->m_data) {
+        uint32_t new_size = l_data;
+        uint8_t *tmp_data;
+
+        kroundup32(new_size);
+
+        if ((tmp_data = realloc(b->data, new_size)) == NULL) {
+            if (fifo->verbose) fprintf(stderr, "[tmp_file] Error: unable to allocate tmp bam data memory.\n");
+            return TMP_SAM_MEM_ERROR;
+        }
+
+        b->data = tmp_data;
+        b->m_data = new_size;
+    }
+
+    memcpy(b->data, p, l_data);
+    b->l_data = l_data;
+
+    fifo->out_pos += sizeof(bam1_core_t) + sizeof(int32_t) + l_data;
+    fifo->count--;
+
+    return 1;
+}
+
+
+/*
+ * Frees up memory, closes the file and deletes it.
+ * Returns 0 on success or EOF on failure.
+ */
+int tmp_fifo_destroy(tmp_fifo_t *fifo) {
+    int ret = 0;
+
+    if (fifo->fp)
+        ret = fclose(fifo->fp);
+
+    free(fifo->in_buf);
+    free(fifo->out_buf);
+    free(fifo->comp_buf);
+    free(fifo->name);
+    memset(fifo, 0, sizeof(*fifo));
 
     return ret;
 }
