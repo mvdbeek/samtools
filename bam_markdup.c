@@ -30,6 +30,8 @@ Copyright (c) 2009,2018 The Broad Institute.  MIT license.
 #include <config.h>
 
 #include <stdlib.h>
+#include <stddef.h>
+#include <inttypes.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -46,6 +48,7 @@ Copyright (c) 2009,2018 The Broad Institute.  MIT license.
 #include "htslib/klist.h"
 #include "htslib/kstring.h"
 #include "tmp_file.h"
+#include "ext_sort.h"
 #include "bam.h"
 
 
@@ -79,6 +82,8 @@ typedef struct {
     int dc;
     int move_umi;
     char umi_sep;
+    int two_pass;
+    size_t two_pass_mem;
 } md_param_t;
 
 typedef struct {
@@ -2177,6 +2182,1404 @@ static void do_stats(md_param_t *param, bam_hdr_t *header, stats_block_t *stat_a
 }
 
 
+/*
+  Two-pass duplicate marking (--two-pass).
+
+  The streaming code above keeps every record inside the -l window in memory,
+  which on a deep pile means every record of the pile.  This mode keeps
+  memory within a budget at any depth and makes the same decisions:
+
+  Pass 1 copies every record to a temporary file (tmp_file.c) and, for each
+  examined read, adds a compact md2_read_t (keys, scores, optical
+  coordinates and name) to two external sorts (ext_sort.c), one by pair key
+  and one by single key.  It also simulates the release of reads from the
+  streaming window, which decides how long a hash entry lives: each read
+  records the first record still in the window when it was examined (head).
+
+  Resolving goes through the single keys and then the pair keys, each
+  sorted by key and then by input order, and replays the hash logic of
+  test_for_duplication group by group.  A group ends where the streaming code
+  would have dropped its hash entry.  With check_chain the duplicates that
+  test_for_duplication links into a chain are collected per chain and the
+  checks of find_duplicate_chains are applied to them.  The resulting
+  changes (flag, do, dt and dc tags) are sorted by record number.
+
+  Pass 2 reads the temporary file back and applies those changes, so the
+  output is in input order as before.
+*/
+
+#define MD2_PAIRED   0x01   // has_mate()
+#define MD2_QCFAIL   0x02
+#define MD2_SUPP     0x04   // SA, XA or mate unmapped: goes in the -S duplicate names
+#define MD2_HAS_MS   0x08
+#define MD2_COORDS   0x10   // optical coordinates read from the name
+#define MD2_OPT      0x20   // marked as optical duplicate when first marked
+
+#define MD2_DT_NONE 0
+#define MD2_DT_LB   1
+#define MD2_DT_SQ   2
+
+typedef struct {
+    key_data_t key;         // sort key: single key or pair key
+    key_data_t pair_key;    // pair key of a paired read
+    int64_t order;          // idx, or the idx of the paired read a kind 1 entry is attached to
+    int64_t idx;            // record number in the input
+    int64_t head;           // first record still in the window when this read was examined
+    int64_t score;
+    int64_t mate_score;
+    long x, y;
+    int32_t rg;
+    int32_t t_beg, t_end;
+    uint16_t flags;
+    uint8_t kind;           // 0 examined read, 1 single duplicate attached to a paired read
+    uint8_t pad;
+    uint32_t name_len;      // including the NUL
+    char name[];
+} md2_read_t;
+
+typedef struct {
+    key_data_t key;         // pair key of the paired read gaining the count
+    int64_t pidx;
+    int64_t time;           // record number of the read causing it
+} md2_dc_event_t;
+
+typedef struct {
+    int64_t idx;
+    int64_t dc;             // value for the dc tag, -1 for the default
+    uint8_t kind;           // 0 examined read, 1 supplementary etc. marked by name (-S)
+    uint8_t dup;
+    uint8_t dt;
+    uint8_t pad;
+    uint32_t do_len;        // including the NUL, 0 for no do tag
+    char do_name[];
+} md2_decision_t;
+
+typedef struct {
+    int64_t time;           // order of marking, as for the dup_hash
+    int32_t rg;
+    uint8_t kind;           // 0 marked, 1 later changed to optical
+    uint8_t sub;
+    uint8_t type;
+    uint8_t pad;
+    uint32_t name_len;
+    uint32_t orig_len;      // 0 when there is no original name
+    char data[];            // name, then original name
+} md2_dup_name_t;
+
+typedef struct {
+    int64_t idx;
+    uint32_t name_len;
+    uint32_t pad;
+    char name[];
+} md2_supp_read_t;
+
+typedef struct {
+    md2_read_t *r;
+    int opt;
+} md2_window_t;
+
+typedef struct {
+    int32_t tid;
+    hts_pos_t pos;          // largest window position up to here
+    int64_t count;
+} md2_pending_t;
+
+typedef struct {
+    md_param_t *param;
+    stats_block_t *stats;
+    warning_t *warnings;
+    int check_chain;
+    ext_sort_t *pairs, *singles, *chain, *dc_events, *decisions, *dup_names, *supp_reads;
+    const md2_dc_event_t *dc_cur;
+    kstring_t buf;
+    md2_window_t *win;
+    size_t win_start, win_end, win_size;
+} md2_ctx_t;
+
+
+static int md2_key_cmp(const key_data_t *a, const key_data_t *b) {
+#define MD2_CMP(f) if (a->f != b->f) return a->f < b->f ? -1 : 1
+    MD2_CMP(this_ref);
+    MD2_CMP(this_coord);
+    MD2_CMP(orientation);
+    MD2_CMP(single);
+    MD2_CMP(barcode);
+    MD2_CMP(read_group);
+
+    if (!a->single) {
+        MD2_CMP(other_ref);
+        MD2_CMP(other_coord);
+        MD2_CMP(leftmost);
+    }
+
+    return 0;
+}
+
+
+static int md2_read_cmp(const void *av, const void *bv) {
+    const md2_read_t *a = av, *b = bv;
+    int ret;
+
+    if ((ret = md2_key_cmp(&a->key, &b->key)))
+        return ret;
+
+    MD2_CMP(order);
+    MD2_CMP(kind);
+    MD2_CMP(idx);
+
+    return 0;
+}
+
+
+static inline int md2_tile_len(const md2_read_t *r) {
+    return (r->flags & MD2_COORDS) ? r->t_end - r->t_beg : -1;
+}
+
+
+/* The order of check_duplicate_chain's chain_sort: name part, then x. */
+static int md2_chain_cmp(const void *av, const void *bv) {
+    const md2_read_t *a = av, *b = bv;
+    int al = md2_tile_len(a), bl = md2_tile_len(b), ret;
+
+    if (al != bl)
+        return al < bl ? -1 : 1;
+
+    if (al > 0 && (ret = memcmp(a->name + a->t_beg, b->name + b->t_beg, al)))
+        return ret;
+
+    MD2_CMP(x);
+    MD2_CMP(idx);
+
+    return 0;
+}
+
+
+static int md2_dc_event_cmp(const void *av, const void *bv) {
+    const md2_dc_event_t *a = av, *b = bv;
+    int ret;
+
+    if ((ret = md2_key_cmp(&a->key, &b->key)))
+        return ret;
+
+    MD2_CMP(pidx);
+    MD2_CMP(time);
+
+    return 0;
+}
+
+
+static int md2_decision_cmp(const void *av, const void *bv) {
+    const md2_decision_t *a = av, *b = bv;
+
+    MD2_CMP(idx);
+    MD2_CMP(kind);
+
+    return 0;
+}
+
+
+static int md2_dup_name_cmp(const void *av, const void *bv) {
+    const md2_dup_name_t *a = av, *b = bv;
+    int ret;
+
+    if ((ret = strcmp(a->data, b->data)))
+        return ret;
+
+    MD2_CMP(kind);
+    MD2_CMP(time);
+    MD2_CMP(sub);
+
+    return 0;
+}
+
+
+static int md2_supp_read_cmp(const void *av, const void *bv) {
+    const md2_supp_read_t *a = av, *b = bv;
+    int ret;
+
+    if ((ret = strcmp(a->name, b->name)))
+        return ret;
+
+    MD2_CMP(idx);
+
+    return 0;
+}
+#undef MD2_CMP
+
+
+static inline uint32_t md2_read_len(const md2_read_t *r) {
+    return offsetof(md2_read_t, name) + r->name_len;
+}
+
+
+/* Copy a read into a growable buffer. */
+static md2_read_t *md2_copy_read(md2_read_t **dst, size_t *size, const md2_read_t *src) {
+    uint32_t len = md2_read_len(src);
+
+    if (len > *size) {
+        md2_read_t *tmp = realloc(*dst, len);
+
+        if (!tmp) {
+            print_error("markdup", "error, unable to allocate memory for read.\n");
+            return NULL;
+        }
+
+        *dst = tmp;
+        *size = len;
+    }
+
+    memcpy(*dst, src, len);
+
+    return *dst;
+}
+
+
+static int md2_add_decision(md2_ctx_t *ctx, int64_t idx, uint8_t kind, uint8_t dup, uint8_t dt,
+                            int64_t dc, const char *do_name) {
+    md2_decision_t *d;
+    uint32_t do_len = do_name ? strlen(do_name) + 1 : 0;
+    uint32_t len = offsetof(md2_decision_t, do_name) + do_len;
+
+    ctx->buf.l = 0;
+
+    if (ks_resize(&ctx->buf, len) < 0)
+        return -1;
+
+    d = (md2_decision_t *)ctx->buf.s;
+    memset(d, 0, offsetof(md2_decision_t, do_name));
+    d->idx = idx;
+    d->dc = dc;
+    d->kind = kind;
+    d->dup = dup;
+    d->dt = dt;
+    d->do_len = do_len;
+
+    if (do_len)
+        memcpy(d->do_name, do_name, do_len);
+
+    return ext_sort_add(ctx->decisions, d, len);
+}
+
+
+static int md2_add_dup_name(md2_ctx_t *ctx, const char *name, int64_t time, uint8_t sub, uint8_t kind,
+                            uint8_t type, int32_t rg, const char *orig) {
+    md2_dup_name_t *n;
+    uint32_t name_len = strlen(name) + 1;
+    uint32_t orig_len = orig ? strlen(orig) + 1 : 0;
+    uint32_t len = offsetof(md2_dup_name_t, data) + name_len + orig_len;
+
+    ctx->buf.l = 0;
+
+    if (ks_resize(&ctx->buf, len) < 0)
+        return -1;
+
+    n = (md2_dup_name_t *)ctx->buf.s;
+    memset(n, 0, offsetof(md2_dup_name_t, data));
+    n->time = time;
+    n->rg = rg;
+    n->kind = kind;
+    n->sub = sub;
+    n->type = type;
+    n->name_len = name_len;
+    n->orig_len = orig_len;
+    memcpy(n->data, name, name_len);
+
+    if (orig_len)
+        memcpy(n->data + name_len, orig, orig_len);
+
+    return ext_sort_add(ctx->dup_names, n, len);
+}
+
+
+/* is_optical_duplicate on the stored name parts and coordinates. */
+static int md2_is_optical(md_param_t *param, const md2_read_t *ori, const md2_read_t *dup) {
+    int len = md2_tile_len(ori);
+    long xdiff, ydiff;
+
+    if (len < 0 || len != md2_tile_len(dup))
+        return 0;
+
+    if (memcmp(ori->name + ori->t_beg, dup->name + dup->t_beg, len))
+        return 0;
+
+    xdiff = ori->x > dup->x ? ori->x - dup->x : dup->x - ori->x;
+    ydiff = ori->y > dup->y ? ori->y - dup->y : dup->y - ori->y;
+
+    return xdiff <= param->opt_dist && ydiff <= param->opt_dist;
+}
+
+
+/* mark_duplicates: the duplicate gets its flag, a do tag naming the
+   original and a dt tag.  time and sub give the order in which the streaming
+   code would have marked it, for the first-come entries of the -S names.
+   With check_chain the duplicate goes into the current chain and its tags are
+   decided when the chain is complete. */
+static int md2_mark(md2_ctx_t *ctx, const md2_read_t *dup, const md2_read_t *ori,
+                    int64_t time, uint8_t sub, int32_t rg, long *optical) {
+    md_param_t *param = ctx->param;
+    int opt = 0;
+
+    if (param->opt_dist && md2_is_optical(param, ori, dup)) {
+        opt = 1;
+        (*optical)++;
+    }
+
+    if (param->supp && (dup->flags & MD2_SUPP)) {
+        if (md2_add_dup_name(ctx, dup->name, time, sub, 0, opt ? 'O' : 0, rg,
+                             param->tag ? ori->name : NULL))
+            return -1;
+    }
+
+    if (ctx->check_chain) {
+        md2_read_t *c;
+        uint32_t len = md2_read_len(dup);
+
+        ctx->buf.l = 0;
+
+        if (ks_resize(&ctx->buf, len) < 0)
+            return -1;
+
+        c = (md2_read_t *)ctx->buf.s;
+        memcpy(c, dup, len);
+
+        if (opt)
+            c->flags |= MD2_OPT;
+
+        return ext_sort_add(ctx->chain, c, len);
+    }
+
+    return md2_add_decision(ctx, dup->idx, 0, 1,
+                            param->opt_dist ? (opt ? MD2_DT_SQ : MD2_DT_LB) : MD2_DT_NONE,
+                            -1, param->tag ? ori->name : NULL);
+}
+
+
+/* Count (and consume) the dc increments a paired read got from single reads
+   up to and including record number upto.  The reads are asked for in the
+   order of the pair sort, so the events are read in step with it. */
+static int64_t md2_dc_count(md2_ctx_t *ctx, const md2_read_t *p, int64_t upto) {
+    int64_t n = 0;
+
+    if (!ctx->param->dc)
+        return 0;
+
+    while (ctx->dc_cur) {
+        const md2_dc_event_t *e = ctx->dc_cur;
+        int c = md2_key_cmp(&e->key, &p->key);
+
+        if (!c)
+            c = e->pidx < p->idx ? -1 : e->pidx > p->idx;
+
+        if (c > 0 || (c == 0 && e->time > upto))
+            break;
+
+        if (c == 0)
+            n++;
+
+        ctx->dc_cur = ext_sort_next(ctx->dc_events, NULL);
+    }
+
+    return n;
+}
+
+
+static int md2_add_dc_event(md2_ctx_t *ctx, const md2_read_t *p, int64_t time) {
+    md2_dc_event_t e;
+
+    memset(&e, 0, sizeof(e));
+    e.key = p->pair_key;
+    e.pidx = p->idx;
+    e.time = time;
+
+    return ext_sort_add(ctx->dc_events, &e, sizeof(e));
+}
+
+
+/* The duplicate of the comparison in check_duplicate_chain: does chk lose
+   to cur? */
+static int md2_chk_loses(const md2_read_t *cur, const md2_read_t *chk) {
+    int cur_paired = (cur->flags & MD2_PAIRED) != 0;
+    int chk_paired = (chk->flags & MD2_PAIRED) != 0;
+    int64_t cur_score, chk_score;
+
+    if (cur_paired != chk_paired)
+        return !chk_paired;
+
+    if ((cur->flags & MD2_QCFAIL) != (chk->flags & MD2_QCFAIL)) {
+        if (cur->flags & MD2_QCFAIL) {
+            cur_score = 0;
+            chk_score = 1;
+        } else {
+            cur_score = 1;
+            chk_score = 0;
+        }
+    } else {
+        cur_score = cur->score;
+        chk_score = chk->score;
+
+        if (cur_paired) {
+            chk_score += chk->mate_score;
+            cur_score += cur->mate_score;
+        }
+    }
+
+    if (cur_score == chk_score) {
+        if (strcmp(chk->name, cur->name) < 0) {
+            chk_score++;
+        } else {
+            chk_score--;
+        }
+    }
+
+    return cur_score > chk_score;
+}
+
+
+/* A duplicate in the chain is settled: write its decision. */
+static int md2_chain_settle(md2_ctx_t *ctx, const md2_read_t *root, const md2_read_t *r, int opt) {
+    md_param_t *param = ctx->param;
+
+    if (opt && !(r->flags & MD2_OPT)) {
+        // optical_retag
+        stats_block_t *stats = ctx->stats + root->rg;
+
+        if (r->flags & MD2_PAIRED) {
+            stats->optical++;
+        } else {
+            stats->single_optical++;
+        }
+
+        if (param->supp && (r->flags & MD2_SUPP)) {
+            if (md2_add_dup_name(ctx, r->name, 0, 0, 1, 'O', 0, NULL))
+                return -1;
+        }
+    }
+
+    return md2_add_decision(ctx, r->idx, 0, 1,
+                            param->opt_dist ? (opt ? MD2_DT_SQ : MD2_DT_LB) : MD2_DT_NONE,
+                            -1, param->tag ? root->name : NULL);
+}
+
+
+static int md2_window_pop(md2_ctx_t *ctx, const md2_read_t *root) {
+    md2_window_t *w = &ctx->win[ctx->win_start++];
+    int ret = md2_chain_settle(ctx, root, w->r, w->opt);
+
+    free(w->r);
+    w->r = NULL;
+
+    return ret;
+}
+
+
+/* find_duplicate_chains for a complete chain: every duplicate gets the
+   original's name in its do tag, and becomes an optical duplicate if it is
+   close to the original or loses to another duplicate close to it.  The
+   pairs check_duplicate_chain compares are those of the same name part
+   within opt_dist of each other in x and y, so a sweep along x does the
+   same work with only the reads within opt_dist of x in memory. */
+static int md2_chain(md2_ctx_t *ctx, const md2_read_t *root) {
+    md_param_t *param = ctx->param;
+    const md2_read_t *r;
+    uint32_t len;
+    int root_ok = param->opt_dist && (root->flags & MD2_COORDS);
+    int ret = 0;
+
+    if (ext_sort_finish(ctx->chain))
+        return -1;
+
+    ctx->win_start = ctx->win_end = 0;
+
+    while ((r = ext_sort_next(ctx->chain, &len))) {
+        md2_window_t *w;
+        size_t i;
+        int opt = (r->flags & MD2_OPT) != 0;
+
+        if (root_ok && (r->flags & MD2_PAIRED) && !(r->flags & MD2_HAS_MS)) {
+            print_error("markdup", "error, no ms score tag. Please run samtools fixmate on file first.\n");
+            print_error("markdup", "error, duplicate checking failed.\n");
+            ret = -1;
+            break;
+        }
+
+        if (!root_ok || !(r->flags & MD2_COORDS)) {
+            if (md2_chain_settle(ctx, root, r, opt)) {
+                ret = -1;
+                break;
+            }
+
+            continue;
+        }
+
+        if (md2_is_optical(param, root, r))
+            opt = 1;
+
+        // settle the reads that can no longer be compared with this one
+        while (ctx->win_start < ctx->win_end) {
+            const md2_read_t *f = ctx->win[ctx->win_start].r;
+            int l = md2_tile_len(f);
+
+            if (l == md2_tile_len(r) && (l <= 0 || memcmp(f->name + f->t_beg, r->name + r->t_beg, l) == 0)
+                && r->x - f->x <= param->opt_dist)
+                break;
+
+            if (md2_window_pop(ctx, root)) {
+                ret = -1;
+                goto out;
+            }
+        }
+
+        if (ctx->win_start == ctx->win_end)
+            ctx->win_start = ctx->win_end = 0;
+
+        for (i = ctx->win_start; i < ctx->win_end; i++) {
+            md2_window_t *o = &ctx->win[i];
+            long ydiff = o->r->y > r->y ? o->r->y - r->y : r->y - o->r->y;
+
+            if ((o->opt && opt) || ydiff > param->opt_dist)
+                continue;
+
+            if (md2_chk_loses(o->r, r)) {
+                opt = 1;
+            } else {
+                o->opt = 1;
+            }
+        }
+
+        if (ctx->win_end == ctx->win_size) {
+            if (ctx->win_start > ctx->win_size / 2) {
+                memmove(ctx->win, ctx->win + ctx->win_start, (ctx->win_end - ctx->win_start) * sizeof(*ctx->win));
+                ctx->win_end -= ctx->win_start;
+                ctx->win_start = 0;
+            } else {
+                size_t new_size = ctx->win_size ? ctx->win_size * 2 : 256;
+                md2_window_t *tmp = realloc(ctx->win, new_size * sizeof(*tmp));
+
+                if (!tmp) {
+                    ret = -1;
+                    break;
+                }
+
+                ctx->win = tmp;
+                ctx->win_size = new_size;
+            }
+        }
+
+        w = &ctx->win[ctx->win_end];
+
+        if (!(w->r = malloc(len))) {
+            ret = -1;
+            break;
+        }
+
+        memcpy(w->r, r, len);
+        w->opt = opt;
+        ctx->win_end++;
+    }
+
+    while (!ret && ctx->win_start < ctx->win_end) {
+        if (md2_window_pop(ctx, root))
+            ret = -1;
+    }
+
+ out:
+    while (ctx->win_start < ctx->win_end) {
+        free(ctx->win[ctx->win_start++].r);
+    }
+
+    if (ext_sort_error(ctx->chain))
+        ret = -1;
+
+    if (ext_sort_reset(ctx->chain))
+        ret = -1;
+
+    return ret;
+}
+
+
+/* End of a group of reads with the same single key. */
+static int md2_end_single_group(md2_ctx_t *ctx, const md2_read_t *e, int64_t e_dc) {
+    md_param_t *param = ctx->param;
+
+    if (e->flags & MD2_PAIRED) {
+        // the chain belongs to the paired read, pass it on to the pair groups
+        if (ctx->check_chain && ext_sort_count(ctx->chain)) {
+            const md2_read_t *r;
+            uint32_t len;
+
+            if (ext_sort_finish(ctx->chain))
+                return -1;
+
+            while ((r = ext_sort_next(ctx->chain, &len))) {
+                md2_read_t *a;
+
+                ctx->buf.l = 0;
+
+                if (ks_resize(&ctx->buf, len) < 0)
+                    return -1;
+
+                a = (md2_read_t *)ctx->buf.s;
+                memcpy(a, r, len);
+                a->key = e->pair_key;
+                a->order = e->idx;
+                a->kind = 1;
+
+                if (ext_sort_add(ctx->pairs, a, len))
+                    return -1;
+            }
+
+            if (ext_sort_error(ctx->chain) || ext_sort_reset(ctx->chain))
+                return -1;
+        }
+    } else {
+        if (param->dc && e_dc != 1) {
+            if (md2_add_decision(ctx, e->idx, 0, 0, MD2_DT_NONE, e_dc, NULL))
+                return -1;
+        }
+
+        if (ctx->check_chain && ext_sort_count(ctx->chain)) {
+            if (md2_chain(ctx, e))
+                return -1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* The single hash part of test_for_duplication. */
+static int md2_resolve_singles(md2_ctx_t *ctx) {
+    md_param_t *param = ctx->param;
+    const md2_read_t *r;
+    md2_read_t *e = NULL;
+    size_t e_size = 0;
+    int64_t first = 0, e_dc = 0;
+    int in_group = 0, ret = -1;
+
+    if (ext_sort_finish(ctx->singles))
+        return -1;
+
+    while ((r = ext_sort_next(ctx->singles, NULL))) {
+        stats_block_t *stats = ctx->stats + r->rg;
+
+        // the hash entry goes when the read that made it leaves the window
+        if (in_group && (md2_key_cmp(&r->key, &e->key) || first < r->head)) {
+            if (md2_end_single_group(ctx, e, e_dc))
+                goto out;
+
+            in_group = 0;
+        }
+
+        if (!in_group) {
+            if (!md2_copy_read(&e, &e_size, r))
+                goto out;
+
+            first = r->idx;
+            e_dc = 1;
+            in_group = 1;
+            continue;
+        }
+
+        if (r->flags & MD2_PAIRED) {
+            if (!(e->flags & MD2_PAIRED)) {
+                // the single read is a duplicate of the paired one
+                if (md2_mark(ctx, e, r, r->idx, 0, r->rg, &stats->single_optical))
+                    goto out;
+
+                stats->single_dup++;
+
+                if (param->dc && md2_add_dc_event(ctx, r, r->idx))
+                    goto out;
+
+                if (!md2_copy_read(&e, &e_size, r))
+                    goto out;
+            }
+        } else if (e->flags & MD2_PAIRED) {
+            if (md2_mark(ctx, r, e, r->idx, 0, r->rg, &stats->single_optical))
+                goto out;
+
+            if (param->dc && md2_add_dc_event(ctx, e, r->idx))
+                goto out;
+
+            stats->single_dup++;
+        } else {
+            if (r->score > e->score) {
+                if (md2_mark(ctx, e, r, r->idx, 0, r->rg, &stats->single_optical))
+                    goto out;
+
+                e_dc = 1 + e_dc;
+
+                if (!md2_copy_read(&e, &e_size, r))
+                    goto out;
+            } else {
+                if (md2_mark(ctx, r, e, r->idx, 0, r->rg, &stats->single_optical))
+                    goto out;
+
+                e_dc += 1;
+            }
+
+            stats->single_dup++;
+        }
+    }
+
+    if (ext_sort_error(ctx->singles))
+        goto out;
+
+    if (in_group && md2_end_single_group(ctx, e, e_dc))
+        goto out;
+
+    ret = 0;
+
+ out:
+    free(e);
+
+    return ret;
+}
+
+
+static int md2_end_pair_group(md2_ctx_t *ctx, const md2_read_t *e, int64_t e_dc) {
+    md_param_t *param = ctx->param;
+
+    if (param->dc) {
+        e_dc += md2_dc_count(ctx, e, INT64_MAX);
+
+        if (e_dc != 1 && md2_add_decision(ctx, e->idx, 0, 0, MD2_DT_NONE, e_dc, NULL))
+            return -1;
+    }
+
+    if (ctx->check_chain && ext_sort_count(ctx->chain))
+        return md2_chain(ctx, e);
+
+    return 0;
+}
+
+
+/* The pair hash part of test_for_duplication. */
+static int md2_resolve_pairs(md2_ctx_t *ctx) {
+    md_param_t *param = ctx->param;
+    const md2_read_t *r;
+    md2_read_t *e = NULL;
+    size_t e_size = 0;
+    uint32_t len;
+    int64_t first = 0, e_dc = 0;
+    int in_group = 0, ret = -1;
+
+    if (param->dc) {
+        if (ext_sort_finish(ctx->dc_events))
+            return -1;
+
+        ctx->dc_cur = ext_sort_next(ctx->dc_events, NULL);
+    }
+
+    if (ext_sort_finish(ctx->pairs))
+        return -1;
+
+    while ((r = ext_sort_next(ctx->pairs, &len))) {
+        stats_block_t *stats = ctx->stats + r->rg;
+        int64_t old_score, new_score, tie_add = 0;
+
+        if (r->kind == 1) {
+            // a single read duplicate in the chain of a read of this group
+            if (ext_sort_add(ctx->chain, r, len))
+                goto out;
+
+            continue;
+        }
+
+        if (in_group && (md2_key_cmp(&r->key, &e->key) || first < r->head)) {
+            if (md2_end_pair_group(ctx, e, e_dc))
+                goto out;
+
+            in_group = 0;
+        }
+
+        if (!in_group) {
+            if (!md2_copy_read(&e, &e_size, r))
+                goto out;
+
+            first = r->idx;
+            e_dc = 1 + md2_dc_count(ctx, e, r->idx);
+            in_group = 1;
+            continue;
+        }
+
+        e_dc += md2_dc_count(ctx, e, r->idx);
+
+        if ((e->flags & MD2_QCFAIL) != (r->flags & MD2_QCFAIL)) {
+            if (e->flags & MD2_QCFAIL) {
+                old_score = 0;
+                new_score = 1;
+            } else {
+                old_score = 1;
+                new_score = 0;
+            }
+        } else {
+            if (!(e->flags & MD2_HAS_MS) || !(r->flags & MD2_HAS_MS)) {
+                print_error("markdup", "error, no ms score tag. Please run samtools fixmate on file first.\n");
+                print_error("markdup", "error, no ms score tag. Please run samtools fixmate on file first.\n");
+                goto out;
+            }
+
+            old_score = e->score + e->mate_score;
+            new_score = r->score + r->mate_score;
+        }
+
+        if (new_score == old_score) {
+            if (strcmp(r->name, e->name) < 0) {
+                tie_add = 1;
+            } else {
+                tie_add = -1;
+            }
+        }
+
+        if (new_score + tie_add > old_score) {
+            int64_t r_dc;
+
+            if (md2_mark(ctx, e, r, r->idx, 1, r->rg, &stats->optical))
+                goto out;
+
+            r_dc = 1 + md2_dc_count(ctx, r, r->idx) + e_dc;
+
+            if (!md2_copy_read(&e, &e_size, r))
+                goto out;
+
+            e_dc = r_dc;
+        } else {
+            if (md2_mark(ctx, r, e, r->idx, 1, r->rg, &stats->optical))
+                goto out;
+
+            e_dc += 1;
+        }
+
+        stats->duplicate++;
+    }
+
+    if (ext_sort_error(ctx->pairs) || (param->dc && ext_sort_error(ctx->dc_events)))
+        goto out;
+
+    if (in_group && md2_end_pair_group(ctx, e, e_dc))
+        goto out;
+
+    ret = 0;
+
+ out:
+    free(e);
+
+    return ret;
+}
+
+
+/* write_everything_with_supplementary_reads looks names up in the dup_hash.
+   Here the duplicate names and the names of the reads it would look up are
+   both sorted by name and joined.  The first duplicate marked with a name
+   gives the entry, as add_duplicate keeps the first. */
+static int md2_join_supp_names(md2_ctx_t *ctx) {
+    md_param_t *param = ctx->param;
+    const md2_dup_name_t *n;
+    const md2_supp_read_t *s;
+    kstring_t name = KS_INITIALIZE, orig = KS_INITIALIZE;
+    int ret = -1;
+
+    if (ext_sort_finish(ctx->dup_names) || ext_sort_finish(ctx->supp_reads))
+        return -1;
+
+    n = ext_sort_next(ctx->dup_names, NULL);
+    s = ext_sort_next(ctx->supp_reads, NULL);
+
+    while (n) {
+        int32_t rg = n->rg;
+        uint8_t type = n->type;
+        int has_orig = n->orig_len != 0;
+
+        name.l = orig.l = 0;
+
+        if (kputs(n->data, &name) < 0 || (has_orig && kputs(n->data + n->name_len, &orig) < 0))
+            goto out;
+
+        while ((n = ext_sort_next(ctx->dup_names, NULL)) && strcmp(n->data, name.s) == 0) {
+            if (n->kind == 1)
+                type = 'O';
+        }
+
+        while (s && strcmp(s->name, name.s) < 0)
+            s = ext_sort_next(ctx->supp_reads, NULL);
+
+        while (s && strcmp(s->name, name.s) == 0) {
+            uint8_t dt = MD2_DT_NONE;
+
+            ctx->stats[rg].np_duplicate++;
+
+            if (param->opt_dist) {
+                if (type) {
+                    dt = MD2_DT_SQ;
+                    ctx->stats[rg].np_opt_duplicate++;
+                } else {
+                    dt = MD2_DT_LB;
+                }
+            }
+
+            if (md2_add_decision(ctx, s->idx, 1, 1, dt, -1, (param->tag && has_orig) ? orig.s : NULL))
+                goto out;
+
+            s = ext_sort_next(ctx->supp_reads, NULL);
+        }
+    }
+
+    if (ext_sort_error(ctx->dup_names) || ext_sort_error(ctx->supp_reads))
+        goto out;
+
+    ret = 0;
+
+ out:
+    ks_free(&name);
+    ks_free(&orig);
+
+    return ret;
+}
+
+
+/* Make the compact record of an examined read and add it to the sorts. */
+static int md2_add_read(md2_ctx_t *ctx, bam1_t *b, int32_t rg, int64_t idx, int64_t head,
+                        hts_pos_t *pos) {
+    md_param_t *param = ctx->param;
+    stats_block_t *stats = ctx->stats + rg;
+    char *qname = bam_get_qname(b);
+    uint32_t name_len = strlen(qname) + 1;
+    uint32_t len = offsetof(md2_read_t, name) + name_len;
+    md2_read_t *r;
+    uint8_t *data;
+    key_data_t single_key;
+
+    ctx->buf.l = 0;
+
+    if (ks_resize(&ctx->buf, len) < 0)
+        return -1;
+
+    r = (md2_read_t *)ctx->buf.s;
+    memset(r, 0, offsetof(md2_read_t, name));
+    memset(&single_key, 0, sizeof(single_key));
+
+    if (has_mate(b)) {
+        if (make_pair_key(param, &r->pair_key, b, rg, &ctx->warnings->bc)) {
+            print_error("markdup", "error, unable to assign pair hash key.\n");
+            return -1;
+        }
+
+        make_single_key(param, &single_key, b, rg, &ctx->warnings->bc);
+        r->flags |= MD2_PAIRED;
+        stats->pair++;
+    } else {
+        make_single_key(param, &single_key, b, rg, &ctx->warnings->bc);
+        stats->single++;
+    }
+
+    *pos = single_key.this_coord; // cigar/orientation modified pos
+
+    r->idx = r->order = idx;
+    r->head = head;
+    r->rg = rg;
+    r->score = calc_score(b);
+
+    if ((data = bam_aux_get(b, "ms"))) {
+        r->mate_score = bam_aux2i(data);
+
+        if (r->mate_score != -1)
+            r->flags |= MD2_HAS_MS;
+    }
+
+    if (b->core.flag & BAM_FQCFAIL)
+        r->flags |= MD2_QCFAIL;
+
+    if (param->supp && (bam_aux_get(b, "SA") || (b->core.flag & BAM_FMUNMAP) || bam_aux_get(b, "XA")))
+        r->flags |= MD2_SUPP;
+
+    if (param->opt_dist) {
+        int t_beg = 0, t_end = 0;
+        long incoming_warnings = ctx->warnings->opt;
+
+        if (get_coordinates(param, qname, &t_beg, &t_end, &r->x, &r->y, &ctx->warnings->opt) == 0) {
+            r->flags |= MD2_COORDS;
+            r->t_beg = t_beg;
+            r->t_end = t_end;
+        }
+
+        if ((ctx->warnings->opt == BMD_WARNING_MAX) && (incoming_warnings != ctx->warnings->opt)) {
+            print_error("markdup", "warning, %ld decipher read name warnings.  New warnings will not be reported.\n",
+                            ctx->warnings->opt);
+        }
+    }
+
+    r->name_len = name_len;
+    memcpy(r->name, qname, name_len);
+
+    r->key = single_key;
+
+    if (ext_sort_add(ctx->singles, r, len))
+        return -1;
+
+    if (r->flags & MD2_PAIRED) {
+        r->key = r->pair_key;
+
+        if (ext_sort_add(ctx->pairs, r, len))
+            return -1;
+    }
+
+    return 0;
+}
+
+
+static int md2_add_supp_read(md2_ctx_t *ctx, bam1_t *b, int64_t idx, bam1_t **umi_b) {
+    md2_supp_read_t *s;
+    char *qname;
+    uint32_t name_len, len;
+
+    if (ctx->param->move_umi) {
+        // the name is looked up after the UMI has been moved out of it
+        if (!*umi_b && !(*umi_b = bam_init1()))
+            return -1;
+
+        if (!bam_copy1(*umi_b, b) || move_umi_to_tag(ctx->param, *umi_b) < 0)
+            return -1;
+
+        qname = bam_get_qname(*umi_b);
+    } else {
+        qname = bam_get_qname(b);
+    }
+
+    name_len = strlen(qname) + 1;
+    len = offsetof(md2_supp_read_t, name) + name_len;
+    ctx->buf.l = 0;
+
+    if (ks_resize(&ctx->buf, len) < 0)
+        return -1;
+
+    s = (md2_supp_read_t *)ctx->buf.s;
+    memset(s, 0, offsetof(md2_supp_read_t, name));
+    s->idx = idx;
+    s->name_len = name_len;
+    memcpy(s->name, qname, name_len);
+
+    return ext_sort_add(ctx->supp_reads, s, len);
+}
+
+
+static int md2_lookup_read_group(md_param_t *param, hash_collection *hashes, bam1_t *b) {
+    if (param->read_groups) {
+        uint8_t *data;
+        char *rg;
+
+        if ((data = bam_aux_get(b, "RG"))) {
+            if ((rg = bam_aux2Z(data))) {
+                khiter_t r = kh_get(read_groups, hashes->rg_hash, rg);
+
+                if (r != kh_end(hashes->rg_hash))
+                    return kh_value(hashes->rg_hash, r);
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+static int bam_mark_duplicates_two_pass(md_param_t *param, bam_hdr_t *header, hash_collection *hashes,
+                                        stats_block_t *stat_array, warning_t *warnings) {
+    md2_ctx_t ctx;
+    tmp_file_t temp;
+    int temp_open = 0, ret, exclude, result = 1;
+    bam1_t *b = NULL, *umi_b = NULL;
+    position_t positions = {0, 0};
+    md2_pending_t *pending = NULL;
+    size_t pend_start = 0, pend_n = 0, pend_size = 0;
+    int64_t idx = 0, released = 0;
+    size_t mem = param->two_pass_mem;
+    const md2_decision_t *d;
+    off_t temp_size = 0;
+    clock_t t_start = clock(), t_pass1 = 0, t_resolve = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.param = param;
+    ctx.stats = stat_array;
+    ctx.warnings = warnings;
+    ctx.check_chain = param->check_chain && (param->tag || param->opt_dist);
+
+    if (!(ctx.pairs      = ext_sort_init(param->prefix, mem / 4,  md2_read_cmp))
+        || !(ctx.singles    = ext_sort_init(param->prefix, mem / 4,  md2_read_cmp))
+        || !(ctx.supp_reads = ext_sort_init(param->prefix, mem / 8,  md2_supp_read_cmp))
+        || !(ctx.chain      = ext_sort_init(param->prefix, mem / 8,  md2_chain_cmp))
+        || !(ctx.decisions  = ext_sort_init(param->prefix, mem / 8,  md2_decision_cmp))
+        || !(ctx.dc_events  = ext_sort_init(param->prefix, mem / 16, md2_dc_event_cmp))
+        || !(ctx.dup_names  = ext_sort_init(param->prefix, mem / 16, md2_dup_name_cmp))) {
+        print_error("markdup", "error, unable to allocate memory to initialise structures.\n");
+        goto fail;
+    }
+
+    if (!(b = bam_init1())) {
+        print_error("markdup", "error, unable to allocate memory for alignment.\n");
+        goto fail;
+    }
+
+    if (tmp_file_open_write(&temp, param->prefix, 1)) {
+        print_error("markdup", "error, unable to open tmp file %s.\n", param->prefix);
+        goto fail;
+    }
+
+    temp_open = 1;
+
+    if (param->include_fails) {
+        exclude = (BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FUNMAP);
+    } else {
+        exclude = (BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FUNMAP | BAM_FQCFAIL);
+    }
+
+    // pass 1
+    while ((ret = sam_read1(param->in, header, b)) >= 0) {
+        int32_t rg;
+        hts_pos_t pos;
+        stats_block_t *stats;
+
+        if (b->core.tid >= 0) {
+            if (b->core.tid < positions.prev_tid ||
+               ((b->core.tid == positions.prev_tid) && (b->core.pos < positions.prev_coord))) {
+                print_error("markdup", "error, not in coordinate sorted order.\n");
+                goto fail;
+            }
+        }
+
+        positions.prev_coord = pos = b->core.pos;
+        positions.prev_tid   = b->core.tid;
+
+        rg = md2_lookup_read_group(param, hashes, b);
+        stats = stat_array + rg;
+        stats->reading++;
+
+        if (param->clear && (b->core.flag & BAM_FDUP)) {
+            uint8_t *data;
+
+            b->core.flag ^= BAM_FDUP;
+
+            if ((data = bam_aux_get(b, "dt")) != NULL) {
+                bam_aux_del(b, data);
+            }
+
+            if ((data = bam_aux_get(b, "do")) != NULL) {
+                bam_aux_del(b, data);
+            }
+        }
+
+        if (!(b->core.flag & exclude)) {
+            stats->examined++;
+
+            if (md2_add_read(&ctx, b, rg, idx, released, &pos))
+                goto fail;
+        } else {
+            stats->excluded++;
+
+            if (param->supp && (b->core.flag & (BAM_FSUPPLEMENTARY | BAM_FUNMAP | BAM_FSECONDARY))
+                && !(param->remove_dups && (b->core.flag & BAM_FDUP))) {
+                if (md2_add_supp_read(&ctx, b, idx, &umi_b))
+                    goto fail;
+            }
+        }
+
+        if (tmp_file_write(&temp, b)) {
+            print_error("markdup", "error, writing temp output failed.\n");
+            goto fail;
+        }
+
+        /* Track the window of write_out_of_scope_reads.  Reads leave it in
+           order, once their position and that of every read before them is
+           out of range, so only runs of reads sharing the largest position so
+           far need keeping. */
+        if (pend_n && pending[(pend_start + pend_n - 1) % pend_size].tid == b->core.tid
+            && pos <= pending[(pend_start + pend_n - 1) % pend_size].pos) {
+            pending[(pend_start + pend_n - 1) % pend_size].count++;
+        } else {
+            if (pend_n == pend_size) {
+                size_t new_size = pend_size ? pend_size * 2 : 64, i;
+                md2_pending_t *tmp = malloc(new_size * sizeof(*tmp));
+
+                if (!tmp) {
+                    print_error("markdup", "error, unable to allocate memory for read window.\n");
+                    goto fail;
+                }
+
+                for (i = 0; i < pend_n; i++)
+                    tmp[i] = pending[(pend_start + i) % pend_size];
+
+                free(pending);
+                pending = tmp;
+                pend_size = new_size;
+                pend_start = 0;
+            }
+
+            pending[(pend_start + pend_n) % pend_size].tid = b->core.tid;
+            pending[(pend_start + pend_n) % pend_size].pos = pos;
+            pending[(pend_start + pend_n) % pend_size].count = 1;
+            pend_n++;
+        }
+
+        while (pend_n) {
+            md2_pending_t *p = &pending[pend_start];
+
+            if (p->pos + param->max_length > positions.prev_coord &&
+                p->tid == positions.prev_tid && (positions.prev_tid != -1 || positions.prev_coord != -1)) {
+                break;
+            }
+
+            released += p->count;
+            pend_start = (pend_start + 1) % pend_size;
+            pend_n--;
+        }
+
+        idx++;
+    }
+
+    if (ret < -1) {
+        print_error("markdup", "error, truncated input file.\n");
+        goto fail;
+    }
+
+    if (tmp_file_end_write(&temp)) {
+        print_error("markdup", "error, unable to end tmp writing.\n");
+        goto fail;
+    }
+
+    temp_size = ftello(temp.fp);
+    t_pass1 = clock();
+
+    // resolve
+    if (md2_resolve_singles(&ctx) || md2_resolve_pairs(&ctx)) {
+        print_error("markdup", "error, duplicate resolution failed.\n");
+        goto fail;
+    }
+
+    if (param->supp && md2_join_supp_names(&ctx)) {
+        print_error("markdup", "error, supplementary duplicate resolution failed.\n");
+        goto fail;
+    }
+
+    if (ext_sort_finish(ctx.decisions))
+        goto fail;
+
+    t_resolve = clock();
+
+    // pass 2
+    if (tmp_file_begin_read(&temp))
+        goto fail;
+
+    d = ext_sort_next(ctx.decisions, NULL);
+
+    for (idx = 0; (ret = tmp_file_read(&temp, b)) > 0; idx++) {
+        int64_t dc = 1;
+
+        if (d && d->idx == idx && d->kind == 0) {
+            if (d->dup) {
+                b->core.flag |= BAM_FDUP;
+
+                if (d->do_len && bam_aux_update_str(b, "do", d->do_len, d->do_name)) {
+                    print_error("markdup", "error, unable to append 'do' tag.\n");
+                    goto fail;
+                }
+
+                if (d->dt)
+                    bam_aux_update_str(b, "dt", 3, d->dt == MD2_DT_SQ ? "SQ" : "LB");
+            }
+
+            if (d->dc >= 0)
+                dc = d->dc;
+
+            d = ext_sort_next(ctx.decisions, NULL);
+        }
+
+        if (param->remove_dups && (b->core.flag & BAM_FDUP))
+            continue;
+
+        if (param->dc && !(b->core.flag & BAM_FDUP))
+            bam_aux_update_int(b, "dc", dc);
+
+        if (param->move_umi && move_umi_to_tag(param, b) < 0)
+            goto fail;
+
+        stat_array[md2_lookup_read_group(param, hashes, b)].writing++;
+
+        if (param->supp) {
+            if (d && d->idx == idx && d->kind == 1) {
+                b->core.flag |= BAM_FDUP;
+
+                if (d->do_len && bam_aux_update_str(b, "do", d->do_len, d->do_name)) {
+                    print_error("markdup", "error, unable to append supplementary 'do' tag.\n");
+                    goto fail;
+                }
+
+                if (d->dt)
+                    bam_aux_update_str(b, "dt", 3, d->dt == MD2_DT_SQ ? "SQ" : "LB");
+
+                d = ext_sort_next(ctx.decisions, NULL);
+            }
+
+            if (param->remove_dups && (b->core.flag & BAM_FDUP))
+                continue;
+
+            if (param->dc && (b->core.flag & BAM_FDUP)) {
+                uint8_t *data = bam_aux_get(b, "dc");
+                if (data) bam_aux_del(b, data);
+            }
+        }
+
+        if (sam_write1(param->out, header, b) < 0) {
+            print_error("markdup", "error, writing final output failed.\n");
+            goto fail;
+        }
+    }
+
+    if (ret < 0 || ext_sort_error(ctx.decisions)) {
+        print_error("markdup", "error, failed to read tmp file.\n");
+        goto fail;
+    }
+
+    if (d) {
+        print_error("markdup", "error, unused duplicate decisions.\n");
+        goto fail;
+    }
+
+    if (hts_verbose >= 4) {
+        fprintf(stderr, "[markdup] two-pass: cpu seconds pass 1 %.1f, resolve %.1f, pass 2 %.1f\n",
+                (double)(t_pass1 - t_start) / CLOCKS_PER_SEC, (double)(t_resolve - t_pass1) / CLOCKS_PER_SEC,
+                (double)(clock() - t_resolve) / CLOCKS_PER_SEC);
+        fprintf(stderr, "[markdup] two-pass: %"PRId64" records, temp records %lld bytes, "
+                "sort files peak (pairs %"PRIu64", singles %"PRIu64", chain %"PRIu64", decisions %"PRIu64
+                ", supp %"PRIu64", dup names %"PRIu64", dc %"PRIu64") bytes\n",
+                idx, (long long) temp_size,
+                ext_sort_disk_peak(ctx.pairs), ext_sort_disk_peak(ctx.singles),
+                ext_sort_disk_peak(ctx.chain), ext_sort_disk_peak(ctx.decisions),
+                ext_sort_disk_peak(ctx.supp_reads), ext_sort_disk_peak(ctx.dup_names),
+                ext_sort_disk_peak(ctx.dc_events));
+    }
+
+    result = 0;
+
+ fail:
+    if (temp_open)
+        tmp_file_destroy(&temp);
+
+    ext_sort_destroy(ctx.pairs);
+    ext_sort_destroy(ctx.singles);
+    ext_sort_destroy(ctx.supp_reads);
+    ext_sort_destroy(ctx.chain);
+    ext_sort_destroy(ctx.decisions);
+    ext_sort_destroy(ctx.dc_events);
+    ext_sort_destroy(ctx.dup_names);
+    free(ctx.win);
+    ks_free(&ctx.buf);
+    free(pending);
+    bam_destroy1(b);
+    if (umi_b) bam_destroy1(umi_b);
+
+    return result;
+}
+
+
 /* Compare the reads near each other (coordinate sorted) and try to spot the duplicates.
    Generally the highest quality scoring is chosen as the original and all others the duplicates.
    The score is based on the sum of the quality values (<= 15) of the read and its mate (if any).
@@ -2254,6 +3657,13 @@ static int bam_mark_duplicates(md_param_t *param) {
     if (stat_array == NULL) {
         print_error("markdup", "error, unable to allocate memory for stats.\n");
         goto fail;
+    }
+
+    if (param->two_pass) {
+        if (bam_mark_duplicates_two_pass(param, header, &hashes, stat_array, &warnings))
+            goto fail;
+
+        goto finish;
     }
 
     // get the buffer going
@@ -2404,6 +3814,7 @@ static int bam_mark_duplicates(md_param_t *param) {
         tmp_file_destroy(&temp);
     }
 
+ finish:
     if (warnings.opt) {
         print_error("markdup", "warning, number of failed attempts to get coordinates from read names = %ld\n",
                         warnings.opt);
@@ -2495,6 +3906,9 @@ static int markdup_usage(void) {
     fprintf(stderr, "  -t                 Mark primary duplicates with the name of the original in a \'do\' tag."
                                         " Mainly for information and debugging.\n");
     fprintf(stderr, "  --duplicate-count  Record the original primary read duplication count(include itself) in a \'dc\' tag.\n");
+    fprintf(stderr, "  --two-pass         Find duplicates with external sorts and a second pass over a\n"
+                    "                     temporary copy of the input; memory use does not grow with depth.\n");
+    fprintf(stderr, "  --two-pass-mem INT Memory for the --two-pass sorts (default 768M).  Implies --two-pass.\n");
 
     sam_global_opt_help(stderr, "-.O..@..");
 
@@ -2516,7 +3930,7 @@ int bam_markdup(int argc, char **argv) {
     char *regex = NULL, *bc_regex = NULL;
     char *regex_order = "txy";
     md_param_t param = {NULL, NULL, NULL, 0, 300, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        1, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, 0, 0, 0, 0, ':'};
+                        1, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, 0, 0, 0, 0, ':', 0, 768 << 20};
 
     static const struct option lopts[] = {
         SAM_OPT_GLOBAL_OPTIONS('-', 0, 'O', 0, 0, '@'),
@@ -2534,6 +3948,8 @@ int bam_markdup(int argc, char **argv) {
         {"duplicate-count", no_argument, NULL, 1011},
         {"move-umi-to-tag", no_argument, NULL, 1012},
         {"umi-separator", required_argument, NULL, 1013},
+        {"two-pass", no_argument, NULL, 1014},
+        {"two-pass-mem", required_argument, NULL, 1015},
         {NULL, 0, NULL, 0}
     };
 
@@ -2573,6 +3989,16 @@ int bam_markdup(int argc, char **argv) {
             case 1011: param.dc = 1; break;
             case 1012: param.move_umi = 1; break;
             case 1013: param.umi_sep = optarg[0]; break;
+            case 1014: param.two_pass = 1; break;
+            case 1015: {
+                    char *q;
+                    param.two_pass_mem = strtol(optarg, &q, 0);
+                    if (*q == 'k' || *q == 'K') param.two_pass_mem <<= 10;
+                    else if (*q == 'm' || *q == 'M') param.two_pass_mem <<= 20;
+                    else if (*q == 'g' || *q == 'G') param.two_pass_mem <<= 30;
+                    param.two_pass = 1;
+                    break;
+                }
             default: if (parse_sam_global_opt(c, optarg, lopts, &ga) == 0) break;
             /* else fall-through */
             case '?': return markdup_usage();
