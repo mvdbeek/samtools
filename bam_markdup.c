@@ -79,6 +79,7 @@ typedef struct {
     int dc;
     int move_umi;
     char umi_sep;
+    size_t max_buffer;
 } md_param_t;
 
 typedef struct {
@@ -146,6 +147,7 @@ typedef struct {
     long single_optical;
     long np_duplicate;
     long np_opt_duplicate;
+    long early;
 } stats_block_t;
 
 static khint32_t do_hash(unsigned char *key, khint32_t len);
@@ -1509,7 +1511,7 @@ static unsigned long estimate_library_size(unsigned long paired_reads, unsigned 
 }
 
 
-static void write_stats(FILE *fp, const char *title,  const char *title_con, stats_block_t *stats) {
+static void write_stats(FILE *fp, const char *title,  const char *title_con, stats_block_t *stats, int early) {
     unsigned long els;
 
     els = estimate_library_size(stats->pair, stats->duplicate, stats->optical);
@@ -1536,10 +1538,14 @@ static void write_stats(FILE *fp, const char *title,  const char *title_con, sta
             "ESTIMATED_LIBRARY_SIZE: %ld\n", stats->reading, stats->writing, stats->excluded, stats->examined, stats->pair, stats->single,
                             stats->duplicate, stats->single_dup, stats->optical, stats->single_optical, stats->np_duplicate, stats->np_opt_duplicate,
                             stats->single_dup + stats->duplicate, stats->single_dup + stats->duplicate + stats->np_duplicate, els);
+
+    if (early) {
+        fprintf(fp, "EARLY WRITTEN: %ld\n", stats->early);
+    }
 }
 
 
-static void write_json_stats(FILE *fp, const char *offset, const char *group_name, stats_block_t *stats, const char *end) {
+static void write_json_stats(FILE *fp, const char *offset, const char *group_name, stats_block_t *stats, int early, const char *end) {
     unsigned long  els;
 
     els = estimate_library_size(stats->pair, stats->duplicate, stats->optical);
@@ -1564,6 +1570,10 @@ static void write_json_stats(FILE *fp, const char *offset, const char *group_nam
     fprintf(fp, "%s\"DUPLICATE TOTAL\": %ld,\n", offset, stats->single_dup + stats->duplicate + stats->np_duplicate);
     fprintf(fp, "%s\"ESTIMATED_LIBRARY_SIZE\": %ld", offset, els);
 
+    if (early) {
+        fprintf(fp, ",\n%s\"EARLY WRITTEN\": %ld", offset, stats->early);
+    }
+
     if (end) {
         fprintf(fp, "%s", end);
     }
@@ -1580,6 +1590,7 @@ typedef struct {
 typedef struct {
     long bc;
     long opt;
+    long early;
 } warning_t;
 
 typedef struct {
@@ -1917,9 +1928,98 @@ static int write_single_read(md_param_t *param, bam_hdr_t *header, tmp_file_t *t
 }
 
 
+/* With --max-buffer a read can be written out while other reads of its duplicate chain are still
+   in the buffer, and the buffer slot of a written read is reused for the next read.  Finish the
+   chain (as on a normal write) and then break it up, so that no read left in the buffer still
+   points at the one being written.  Reads that join one of these reads later start a new chain. */
+static int release_chain(md_param_t *param, read_queue_t *in_read, khash_t(duplicates) *dup_hash,
+                         check_list_t *dup_list, long *warn, stats_block_t *stats) {
+    read_queue_t *current, *next;
+
+    while (in_read->original) in_read = in_read->original;
+
+    for (current = in_read; current; current = current->duplicate) {
+        if (!current->dup_checked) {
+            if (find_duplicate_chains(param, in_read, dup_hash, dup_list, warn, stats))
+                return 1;
+
+            break;
+        }
+    }
+
+    for (current = in_read; current; current = next) {
+        next = current->duplicate;
+        current->duplicate = NULL;
+        current->original = NULL;
+    }
+
+    return 0;
+}
+
+
+/* Remove a read that is written out early from a duplicate hash.  If a later read has replaced
+   it as the best of its set, keep the entry and hand the key over to that read, so the set can
+   still be matched. */
+static void release_early_key(khash_t(reads) *hash, key_data_t *key, read_queue_t *in_read, int pair) {
+    khiter_t k = kh_get(reads, hash, *key);
+    read_queue_t *best;
+
+    if (k == kh_end(hash))
+        return;
+
+    best = kh_val(hash, k).p;
+
+    if (best == in_read) {
+        kh_del(reads, hash, k);
+    } else if (pair) {
+        best->pair_key = *key;
+    } else {
+        best->single_key = *key;
+    }
+}
+
+
+#ifdef MD_DEBUG_BUFFER
+/* Debug check for --max-buffer: nothing left in the buffer or (if hashes is given) the hashes may
+   point at a read that is about to be released. */
+static void check_released(klist_t(read_queue) *read_buffer, hash_collection *hashes, read_queue_t *in_read) {
+    kliter_t(read_queue) *rq;
+    khiter_t k;
+
+    for (rq = kl_begin(read_buffer); rq != kl_end(read_buffer); rq = kl_next(rq)) {
+        read_queue_t *r = &kl_val(rq);
+
+        if (r != in_read && bam_get_qname(r->b) && (r->original == in_read || r->duplicate == in_read)) {
+            fprintf(stderr, "[markdup] debug: %s still links to released read %s\n",
+                    bam_get_qname(r->b), bam_get_qname(in_read->b));
+            abort();
+        }
+    }
+
+    if (!hashes)
+        return;
+
+    for (k = kh_begin(hashes->pair_hash); k != kh_end(hashes->pair_hash); k++) {
+        if (kh_exist(hashes->pair_hash, k) && kh_val(hashes->pair_hash, k).p == in_read) {
+            fprintf(stderr, "[markdup] debug: pair hash still holds released read %s\n", bam_get_qname(in_read->b));
+            abort();
+        }
+    }
+
+    for (k = kh_begin(hashes->single_hash); k != kh_end(hashes->single_hash); k++) {
+        if (kh_exist(hashes->single_hash, k) && kh_val(hashes->single_hash, k).p == in_read) {
+            fprintf(stderr, "[markdup] debug: single hash still holds released read %s\n", bam_get_qname(in_read->b));
+            abort();
+        }
+    }
+}
+#endif
+
+
 /* markdup uses a moving window along the length of the contig.  Once the window has moved past the
    read (left hand pos plus length) and so passed the possibility of being a duplicate it gets
-   written out and removed from memory. */
+   written out and removed from memory.  With --max-buffer, the oldest reads are also written out
+   while the buffer holds more reads than that, even if they are still in the window. */
 
 static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp,
         position_t *positions, klist_t(read_queue) *read_buffer,
@@ -1931,13 +2031,18 @@ static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_fi
 
     rq = kl_begin(read_buffer);
     while (rq != kl_end(read_buffer)) {
+        int early = 0;
+
         in_read = &kl_val(rq);
 
         /* keep a moving window of reads based on coordinates and max read length.  Any unaligned reads
            should just be written as they cannot be matched as duplicates. */
         if (in_read->pos + param->max_length > positions->prev_coord &&
             in_read->b->core.tid == positions->prev_tid && (positions->prev_tid != -1 || positions->prev_coord != -1)) {
-            break;
+            if (!param->max_buffer || read_buffer->size <= param->max_buffer)
+                break;
+
+            early = 1;
         }
 
         if (param->check_chain && !in_read->dup_checked && (in_read->original || in_read->duplicate)) {
@@ -1947,24 +2052,56 @@ static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_fi
             }
         }
 
+        if (param->max_buffer && (in_read->original || in_read->duplicate)) {
+            if (release_chain(param, in_read, hashes->dup_hash, dup_list, &warnings->opt, stat_array)) {
+                print_error("markdup", "error, duplicate checking failed.\n");
+                return 1;
+            }
+        }
+
+        if (early) {
+            if (warnings->early++ == 0) {
+                print_error("markdup", "warning, more than %zu reads in the buffer (--max-buffer), "
+                            "writing reads out before all of their possible duplicates are seen.\n", param->max_buffer);
+            }
+
+            stat_array[in_read->read_group].early++;
+        }
+
         if (!param->remove_dups || !(in_read->b->core.flag & BAM_FDUP)) {
             if (write_single_read(param, header, temp, in_read, stat_array))
                 return 1;
         }
 
         // remove from hash
-        if (in_read->pair_key.single == 0) {
-            k = kh_get(reads, hashes->pair_hash, in_read->pair_key);
-            kh_del(reads, hashes->pair_hash, k);
+        if (early) {
+            if (in_read->pair_key.single == 0)
+                release_early_key(hashes->pair_hash, &in_read->pair_key, in_read, 1);
+
+            if (in_read->single_key.single == 1)
+                release_early_key(hashes->single_hash, &in_read->single_key, in_read, 0);
+        } else {
+            if (in_read->pair_key.single == 0) {
+                k = kh_get(reads, hashes->pair_hash, in_read->pair_key);
+                kh_del(reads, hashes->pair_hash, k);
+            }
+
+            if (in_read->single_key.single == 1) {
+                k = kh_get(reads, hashes->single_hash, in_read->single_key);
+                kh_del(reads, hashes->single_hash, k);
+            }
         }
 
-        if (in_read->single_key.single == 1) {
-            k = kh_get(reads, hashes->single_hash, in_read->single_key);
-            kh_del(reads, hashes->single_hash, k);
-        }
+#ifdef MD_DEBUG_BUFFER
+        if (param->max_buffer)
+            check_released(read_buffer, hashes, in_read);
+#endif
 
         kl_shift(read_queue, read_buffer, NULL);
         bam_destroy1(in_read->b);
+#ifdef MD_DEBUG_BUFFER
+        memset(in_read, 0xa5, sizeof(*in_read));
+#endif
         rq = kl_begin(read_buffer);
     }
 
@@ -1994,14 +2131,29 @@ static int write_out_end_of_list(md_param_t *param, bam_hdr_t *header, tmp_file_
                 }
             }
 
+            if (param->max_buffer && (in_read->original || in_read->duplicate)) {
+                if (release_chain(param, in_read, hashes->dup_hash, dup_list, &warnings->opt, stat_array)) {
+                    print_error("markdup", "error, duplicate checking failed.\n");
+                    return 1;
+                }
+            }
+
             if (!param->remove_dups || !(in_read->b->core.flag & BAM_FDUP)) {
                 if (write_single_read(param, header, temp, in_read, stat_array))
                     return 1;
             }
         }
 
+#ifdef MD_DEBUG_BUFFER
+        if (param->max_buffer && bam_get_qname(in_read->b))
+            check_released(read_buffer, NULL, in_read); // the hashes are not used any more
+#endif
+
         kl_shift(read_queue, read_buffer, NULL);
         bam_destroy1(in_read->b);
+#ifdef MD_DEBUG_BUFFER
+        memset(in_read, 0xa5, sizeof(*in_read));
+#endif
         rq = kl_begin(read_buffer);
     }
 
@@ -2117,21 +2269,22 @@ static void do_stats(md_param_t *param, bam_hdr_t *header, stats_block_t *stat_a
             total.single_optical += stat_array[i].single_optical;
             total.np_duplicate += stat_array[i].np_duplicate;
             total.np_opt_duplicate += stat_array[i].np_opt_duplicate;
+            total.early += stat_array[i].early;
         }
     }
 
     if (!param->json) {
-        write_stats(fp, "COMMAND: ", param->arg_list, &total);
+        write_stats(fp, "COMMAND: ", param->arg_list, &total, param->max_buffer > 0);
         fprintf(fp, "\n");
 
         if (param->read_groups) {
             if (stat_array[0].reading) {
-                write_stats(fp, "READ GROUP: ", "ungrouped", stat_array);
+                write_stats(fp, "READ GROUP: ", "ungrouped", stat_array, param->max_buffer > 0);
                 fprintf(fp, "\n");
             }
 
             for (i = 0; i < num_groups; i++) {
-                write_stats(fp, "READ GROUP: ", sam_hdr_line_name(header, "RG", i), stat_array + i + 1);
+                write_stats(fp, "READ GROUP: ", sam_hdr_line_name(header, "RG", i), stat_array + i + 1, param->max_buffer > 0);
                 fprintf(fp, "\n");
             }
         }
@@ -2142,21 +2295,21 @@ static void do_stats(md_param_t *param, bam_hdr_t *header, stats_block_t *stat_a
 
         fprintf(fp, "{\n");
         fprintf(fp, "%s\"COMMAND\": \"%s\",\n", space4, param->arg_list);
-        write_json_stats(fp, space4, NULL, &total, param->read_groups ? ",\n" : "\n");
+        write_json_stats(fp, space4, NULL, &total, param->max_buffer > 0, param->read_groups ? ",\n" : "\n");
 
         if (param->read_groups) {
             fprintf(fp, "%s\"READ GROUPS\": [\n", space4);
 
             if (stat_array[0].reading) {
                 fprintf(fp, "%s{\n", space8);
-                write_json_stats(fp, space12, "ungrouped", stat_array, "\n");
+                write_json_stats(fp, space12, "ungrouped", stat_array, param->max_buffer > 0, "\n");
                 fprintf(fp, "%s},\n", space8);
             }
 
             for (i = 0; i < num_groups; i++) {
                 fprintf(fp, "%s{\n", space8);
 
-                write_json_stats(fp, space12,  sam_hdr_line_name(header, "RG", i), stat_array + i + 1, "\n");
+                write_json_stats(fp, space12,  sam_hdr_line_name(header, "RG", i), stat_array + i + 1, param->max_buffer > 0, "\n");
 
                 if (i < num_groups -1 ) {
                     fprintf(fp, "%s},\n", space8);
@@ -2196,7 +2349,7 @@ static int bam_mark_duplicates(md_param_t *param) {
     int ret;
     stats_block_t *stats, *stat_array = NULL;
     int num_groups = 0;
-    warning_t warnings = {0, 0};
+    warning_t warnings = {0, 0, 0};
     tmp_file_t temp;
     char *idx_fn = NULL;
     int exclude = 0;
@@ -2413,6 +2566,10 @@ static int bam_mark_duplicates(md_param_t *param) {
         print_error("markdup", "warning, number of failed attempts to get barcodes = %ld\n", warnings.bc);
     }
 
+    if (warnings.early) {
+        print_error("markdup", "warning, number of reads written out early because of --max-buffer = %ld\n", warnings.early);
+    }
+
     if (param->do_stats) {
         do_stats(param, header, stat_array, num_groups);
     }
@@ -2495,6 +2652,8 @@ static int markdup_usage(void) {
     fprintf(stderr, "  -t                 Mark primary duplicates with the name of the original in a \'do\' tag."
                                         " Mainly for information and debugging.\n");
     fprintf(stderr, "  --duplicate-count  Record the original primary read duplication count(include itself) in a \'dc\' tag.\n");
+    fprintf(stderr, "  --max-buffer INT   Hold at most INT reads in memory; on deep piles, reads are written\n"
+                    "                     before all their possible duplicates are seen (0 = unlimited) [0]\n");
 
     sam_global_opt_help(stderr, "-.O..@..");
 
@@ -2516,7 +2675,7 @@ int bam_markdup(int argc, char **argv) {
     char *regex = NULL, *bc_regex = NULL;
     char *regex_order = "txy";
     md_param_t param = {NULL, NULL, NULL, 0, 300, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        1, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, 0, 0, 0, 0, ':'};
+                        1, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, 0, 0, 0, 0, ':', 0};
 
     static const struct option lopts[] = {
         SAM_OPT_GLOBAL_OPTIONS('-', 0, 'O', 0, 0, '@'),
@@ -2534,6 +2693,7 @@ int bam_markdup(int argc, char **argv) {
         {"duplicate-count", no_argument, NULL, 1011},
         {"move-umi-to-tag", no_argument, NULL, 1012},
         {"umi-separator", required_argument, NULL, 1013},
+        {"max-buffer", required_argument, NULL, 1014},
         {NULL, 0, NULL, 0}
     };
 
@@ -2573,6 +2733,18 @@ int bam_markdup(int argc, char **argv) {
             case 1011: param.dc = 1; break;
             case 1012: param.move_umi = 1; break;
             case 1013: param.umi_sep = optarg[0]; break;
+            case 1014: {
+                char *end;
+                long long mb = strtoll(optarg, &end, 10);
+
+                if (*optarg == '\0' || *end != '\0' || mb < 0) {
+                    print_error("markdup", "error, --max-buffer must be a non-negative integer.\n");
+                    return markdup_usage();
+                }
+
+                param.max_buffer = mb;
+                break;
+            }
             default: if (parse_sam_global_opt(c, optarg, lopts, &ga) == 0) break;
             /* else fall-through */
             case '?': return markdup_usage();

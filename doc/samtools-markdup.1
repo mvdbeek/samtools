@@ -70,6 +70,8 @@ samtools markdup
 .RB [ --barcode-name ]
 .RB [ --barcode-rgx ]
 .RB [ --use-read-groups ]
+.RB [ --max-buffer
+.IR INT ]
 .I in.algsort.bam out.bam
 
 .SH DESCRIPTION
@@ -191,6 +193,19 @@ Character to use as separator for the UMI in the read name (default is ':'). If 
 .B --use-read-groups
 The @RG tags must now also match to be a duplicate.
 .TP
+.BI "--max-buffer " INT
+Hold at most \fIINT\fR reads in memory.  markdup keeps every read within
+\fB-l\fR bases of the current position in memory until it can no longer have a
+duplicate, which on very deep piles (e.g. poly-G artefacts) can need tens of
+gigabytes.  When more than \fIINT\fR reads are held, the oldest reads are written
+out early.  Reads that arrive later can then no longer be compared with them, so
+some duplicates may go unmarked or a lower quality read may be kept as the
+original.  All held reads count, including those excluded from duplicate
+marking.  The number of reads written out early is reported as
+\fBEARLY WRITTEN\fR in the stats and a warning is printed.  Each read costs
+roughly 0.5 to 1 KB, depending on read length and tags.
+Default is 0, no limit.
+.TP
 .B --no-PG
 Do not add a PG line to the output file.
 .TP
@@ -233,6 +248,10 @@ duplicate reads.
 .br
 \fBESTIMATED LIBRARY SIZE\fR: estimate of the number of unique fragments in the
 sequencing library.
+.br
+\fBEARLY WRITTEN\fR: reads written out (or removed, with \fB-r\fR) before the
+end of their duplicate window because of \fB--max-buffer\fR.  Only reported
+when \fB--max-buffer\fR is set.
 
 
 Estimated library size makes various assumptions e.g. the library consists of
