@@ -31,6 +31,8 @@ DEALINGS IN THE SOFTWARE
 #include <unistd.h>
 #include <sys/types.h>
 
+#include <lz4.h>
+
 #include "ext_sort.h"
 
 #ifdef _WIN32
@@ -38,16 +40,17 @@ DEALINGS IN THE SOFTWARE
 #endif
 
 // In memory, each record is a header (its length) followed by its data,
-// both padded to 8 bytes.  On disk, a 4-byte length followed by the data.
+// both padded to 8 bytes.  On disk, a run is a stream of 4-byte lengths
+// each followed by the data, cut into blocks of ES_BLOCK bytes that are
+// compressed with LZ4 and stored as raw size, compressed size, data.
 #define ES_ALIGN(x) (((x) + 7) & ~((size_t)7))
 #define ES_HDR 8
-#define ES_MIN_READ_BUF (64 * 1024)
-#define ES_MAX_READ_BUF (4 * 1024 * 1024)
+#define ES_BLOCK (256 * 1024)
 
 typedef struct {
     off_t pos, end;         // unread part of the run in the file
-    uint8_t *buf;           // file buffer
-    size_t buf_size, buf_len, buf_off;
+    uint8_t *buf;           // uncompressed data
+    size_t buf_len, buf_off;
     uint8_t *rec;           // current record, aligned copy
     size_t rec_size;
     uint32_t rec_len;
@@ -65,6 +68,9 @@ struct ext_sort_s {
 
     FILE *fp;               // runs, opened on first spill
     off_t file_end;
+    uint8_t *block;         // block being written
+    size_t block_len;
+    char *comp;             // compressed block
     es_run_t *runs;
     size_t n_runs, runs_size;
 
@@ -138,6 +144,54 @@ static int es_open_file(ext_sort_t *s) {
 }
 
 
+/* Compress and write the current block. */
+static int es_write_block(ext_sort_t *s) {
+    uint32_t hdr[2];
+    int comp_len = LZ4_compress_default((const char *)s->block, s->comp, s->block_len,
+                                        LZ4_compressBound(ES_BLOCK));
+
+    if (comp_len <= 0) {
+        fprintf(stderr, "[ext_sort] error: unable to compress temporary data.\n");
+        return -1;
+    }
+
+    hdr[0] = s->block_len;
+    hdr[1] = comp_len;
+
+    if (fwrite(hdr, sizeof(hdr), 1, s->fp) != 1 || fwrite(s->comp, comp_len, 1, s->fp) != 1) {
+        fprintf(stderr, "[ext_sort] error: unable to write temporary file.\n");
+        return -1;
+    }
+
+    s->file_end += sizeof(hdr) + comp_len;
+    s->block_len = 0;
+
+    return 0;
+}
+
+
+static int es_write(ext_sort_t *s, const void *data, size_t len) {
+    const uint8_t *d = data;
+
+    while (len) {
+        size_t n = ES_BLOCK - s->block_len;
+
+        if (n > len)
+            n = len;
+
+        memcpy(s->block + s->block_len, d, n);
+        s->block_len += n;
+        d += n;
+        len -= n;
+
+        if (s->block_len == ES_BLOCK && es_write_block(s))
+            return -1;
+    }
+
+    return 0;
+}
+
+
 /* Sort the records held in memory and write them out as a run. */
 static int es_spill(ext_sort_t *s) {
     es_run_t *run;
@@ -145,6 +199,11 @@ static int es_spill(ext_sort_t *s) {
 
     if (!s->fp && es_open_file(s))
         return -1;
+
+    if (!s->block) {
+        if (!(s->block = malloc(ES_BLOCK)) || !(s->comp = malloc(LZ4_compressBound(ES_BLOCK))))
+            return -1;
+    }
 
     if (s->n_runs == s->runs_size) {
         size_t new_size = s->runs_size ? s->runs_size * 2 : 16;
@@ -165,6 +224,7 @@ static int es_spill(ext_sort_t *s) {
     run = &s->runs[s->n_runs++];
     memset(run, 0, sizeof(*run));
     run->pos = s->file_end;
+    s->block_len = 0;
 
     for (i = 0; i < s->n_offs; i++) {
         uint8_t *r = s->arena + s->offs[i];
@@ -172,14 +232,12 @@ static int es_spill(ext_sort_t *s) {
 
         memcpy(&len, r, sizeof(len));
 
-        if (fwrite(&len, sizeof(len), 1, s->fp) != 1
-            || (len && fwrite(r + ES_HDR, len, 1, s->fp) != 1)) {
-            fprintf(stderr, "[ext_sort] error: unable to write temporary file.\n");
+        if (es_write(s, &len, sizeof(len)) || es_write(s, r + ES_HDR, len))
             return -1;
-        }
-
-        s->file_end += sizeof(len) + len;
     }
+
+    if (s->block_len && es_write_block(s))
+        return -1;
 
     run->end = s->file_end;
     s->disk_written += run->end - run->pos;
@@ -267,33 +325,33 @@ int ext_sort_add(ext_sort_t *s, const void *rec, uint32_t len) {
 }
 
 
-/* Fill the run buffer from the file, keeping any unread bytes.
+/* Decompress the next block of the run after any unread bytes.
    Returns the number of bytes available. */
 static size_t es_fill(ext_sort_t *s, es_run_t *run) {
     size_t keep = run->buf_len - run->buf_off;
-    size_t want;
+    uint32_t hdr[2];
 
     if (keep && run->buf_off)
         memmove(run->buf, run->buf + run->buf_off, keep);
 
     run->buf_off = 0;
     run->buf_len = keep;
-    want = run->buf_size - keep;
 
-    if ((off_t) want > run->end - run->pos)
-        want = run->end - run->pos;
+    if (run->pos >= run->end)
+        return keep;
 
-    if (want) {
-        if (fseeko(s->fp, run->pos, SEEK_SET)
-            || fread(run->buf + keep, 1, want, s->fp) != want) {
-            fprintf(stderr, "[ext_sort] error: unable to read temporary file.\n");
-            s->error = 1;
-            return 0;
-        }
-
-        run->pos += want;
-        run->buf_len += want;
+    if (fseeko(s->fp, run->pos, SEEK_SET)
+        || fread(hdr, sizeof(hdr), 1, s->fp) != 1
+        || hdr[0] > ES_BLOCK || hdr[1] > (uint32_t) LZ4_compressBound(ES_BLOCK)
+        || fread(s->comp, hdr[1], 1, s->fp) != 1
+        || LZ4_decompress_safe(s->comp, (char *)run->buf + keep, hdr[1], ES_BLOCK) != (int) hdr[0]) {
+        fprintf(stderr, "[ext_sort] error: unable to read temporary file.\n");
+        s->error = 1;
+        return 0;
     }
+
+    run->pos += sizeof(hdr) + hdr[1];
+    run->buf_len += hdr[0];
 
     return run->buf_len;
 }
@@ -384,7 +442,7 @@ static void es_sift_down(ext_sort_t *s, size_t i) {
 
 
 int ext_sort_finish(ext_sort_t *s) {
-    size_t i, buf_size;
+    size_t i;
 
     if (s->error)
         return -1;
@@ -403,11 +461,6 @@ int ext_sort_finish(ext_sort_t *s) {
     if (fflush(s->fp))
         return -1;
 
-    // split about half the memory limit between the run buffers
-    buf_size = s->mem_limit / 2 / s->n_runs;
-    if (buf_size < ES_MIN_READ_BUF) buf_size = ES_MIN_READ_BUF;
-    if (buf_size > ES_MAX_READ_BUF) buf_size = ES_MAX_READ_BUF;
-
     if (!(s->heap = realloc(s->heap, (s->n_runs + 1) * sizeof(size_t)))) {
         s->error = 1;
         return -1;
@@ -417,12 +470,11 @@ int ext_sort_finish(ext_sort_t *s) {
         es_run_t *run = &s->runs[i];
         int r;
 
-        if (!(run->buf = malloc(buf_size))) {
+        // a block, plus the start of a record left over from the last one
+        if (!(run->buf = malloc(ES_BLOCK + sizeof(uint32_t)))) {
             s->error = 1;
             return -1;
         }
-
-        run->buf_size = buf_size;
 
         if ((r = es_run_read(s, run)) < 0)
             return -1;
@@ -551,6 +603,8 @@ void ext_sort_destroy(ext_sort_t *s) {
         fclose(s->fp);
 
     free(s->runs);
+    free(s->block);
+    free(s->comp);
     free(s->heap);
     free(s->offs);
     free(s->arena);

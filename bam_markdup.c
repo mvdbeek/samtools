@@ -2279,6 +2279,18 @@ typedef struct {
 } md2_window_t;
 
 typedef struct {
+    int64_t *s;
+    size_t start, end, size;
+} md2_seq_queue_t;
+
+typedef struct {
+    md2_seq_queue_t fifo;   // window reads in this y bucket, oldest first
+    md2_seq_queue_t best;   // reads not beaten by a later read in the bucket
+} md2_bucket_t;
+
+KHASH_MAP_INIT_INT64(md2_buckets, md2_bucket_t)
+
+typedef struct {
     int32_t tid;
     hts_pos_t pos;          // largest window position up to here
     int64_t count;
@@ -2292,8 +2304,11 @@ typedef struct {
     ext_sort_t *pairs, *singles, *chain, *dc_events, *decisions, *dup_names, *supp_reads;
     const md2_dc_event_t *dc_cur;
     kstring_t buf;
-    md2_window_t *win;
-    size_t win_start, win_end, win_size;
+    md2_window_t *win;      // optical sweep window, a ring indexed by sequence number
+    size_t win_size;
+    int64_t win_head, win_tail;
+    khash_t(md2_buckets) *buckets;
+    long bucket_width;
 } md2_ctx_t;
 
 
@@ -2661,9 +2676,99 @@ static int md2_chain_settle(md2_ctx_t *ctx, const md2_read_t *root, const md2_re
 }
 
 
+/* A queue of window sequence numbers. */
+static int md2_seq_push(md2_seq_queue_t *q, int64_t s) {
+    if (q->end == q->size) {
+        if (q->start > q->size / 2) {
+            memmove(q->s, q->s + q->start, (q->end - q->start) * sizeof(*q->s));
+            q->end -= q->start;
+            q->start = 0;
+        } else {
+            size_t new_size = q->size ? q->size * 2 : 16;
+            int64_t *tmp = realloc(q->s, new_size * sizeof(*tmp));
+
+            if (!tmp)
+                return -1;
+
+            q->s = tmp;
+            q->size = new_size;
+        }
+    }
+
+    q->s[q->end++] = s;
+
+    return 0;
+}
+
+
+static inline md2_window_t *md2_win_get(md2_ctx_t *ctx, int64_t seq) {
+    return &ctx->win[seq & (ctx->win_size - 1)];
+}
+
+
+static inline long md2_floor_div(long a, long b) {
+    return a >= 0 ? a / b : -((-a + b - 1) / b);
+}
+
+
+/* Is there a read in the window within opt_dist of y that t loses to? */
+static int md2_win_outranked(md2_ctx_t *ctx, const md2_read_t *t) {
+    long d = ctx->param->opt_dist;
+    long lo = t->y - d, hi = t->y + d;
+    long b, b_end = md2_floor_div(hi, ctx->bucket_width);
+
+    for (b = md2_floor_div(lo, ctx->bucket_width); b <= b_end; b++) {
+        khiter_t k = kh_get(md2_buckets, ctx->buckets, b);
+        md2_bucket_t *bk;
+
+        if (k == kh_end(ctx->buckets))
+            continue;
+
+        bk = &kh_val(ctx->buckets, k);
+
+        if (bk->fifo.start == bk->fifo.end)
+            continue;
+
+        if (b * ctx->bucket_width >= lo && b * ctx->bucket_width + ctx->bucket_width - 1 <= hi) {
+            // the whole bucket is in range, only its best read matters
+            if (md2_chk_loses(md2_win_get(ctx, bk->best.s[bk->best.start])->r, t))
+                return 1;
+        } else {
+            size_t i;
+
+            for (i = bk->fifo.start; i < bk->fifo.end; i++) {
+                const md2_read_t *o = md2_win_get(ctx, bk->fifo.s[i])->r;
+                long ydiff = o->y > t->y ? o->y - t->y : t->y - o->y;
+
+                if (ydiff <= d && md2_chk_loses(o, t))
+                    return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+/* Take the oldest read out of the window and settle it. */
 static int md2_window_pop(md2_ctx_t *ctx, const md2_read_t *root) {
-    md2_window_t *w = &ctx->win[ctx->win_start++];
-    int ret = md2_chain_settle(ctx, root, w->r, w->opt);
+    int64_t seq = ctx->win_head++;
+    md2_window_t *w = md2_win_get(ctx, seq);
+    khiter_t k = kh_get(md2_buckets, ctx->buckets, md2_floor_div(w->r->y, ctx->bucket_width));
+    md2_bucket_t *bk = &kh_val(ctx->buckets, k);
+    int ret;
+
+    // reads leave their bucket in the order they entered it
+    bk->fifo.start++;
+
+    if (bk->best.start < bk->best.end && bk->best.s[bk->best.start] == seq)
+        bk->best.start++;
+
+    // the reads after it in the window are all within opt_dist in x
+    if (!w->opt && md2_win_outranked(ctx, w->r))
+        w->opt = 1;
+
+    ret = md2_chain_settle(ctx, root, w->r, w->opt);
 
     free(w->r);
     w->r = NULL;
@@ -2672,12 +2777,86 @@ static int md2_window_pop(md2_ctx_t *ctx, const md2_read_t *root) {
 }
 
 
+static int md2_window_push(md2_ctx_t *ctx, const md2_read_t *r, uint32_t len, int opt) {
+    int64_t seq;
+    md2_window_t *w;
+    md2_bucket_t *bk;
+    khiter_t k;
+    int absent;
+
+    if ((size_t)(ctx->win_tail - ctx->win_head) == ctx->win_size) {
+        size_t new_size = ctx->win_size ? ctx->win_size * 2 : 256;
+        md2_window_t *tmp = malloc(new_size * sizeof(*tmp));
+
+        if (!tmp)
+            return -1;
+
+        for (seq = ctx->win_head; seq < ctx->win_tail; seq++)
+            tmp[seq & (new_size - 1)] = ctx->win[seq & (ctx->win_size - 1)];
+
+        free(ctx->win);
+        ctx->win = tmp;
+        ctx->win_size = new_size;
+    }
+
+    seq = ctx->win_tail;
+    w = md2_win_get(ctx, seq);
+
+    if (!(w->r = malloc(len)))
+        return -1;
+
+    memcpy(w->r, r, len);
+    w->opt = opt;
+    ctx->win_tail++;
+
+    k = kh_put(md2_buckets, ctx->buckets, md2_floor_div(r->y, ctx->bucket_width), &absent);
+
+    if (absent < 0)
+        return -1;
+
+    bk = &kh_val(ctx->buckets, k);
+
+    if (absent)
+        memset(bk, 0, sizeof(*bk));
+
+    if (md2_seq_push(&bk->fifo, seq))
+        return -1;
+
+    // best keeps the reads not beaten by a later read in the bucket, best first
+    while (bk->best.end > bk->best.start
+           && md2_chk_loses(r, md2_win_get(ctx, bk->best.s[bk->best.end - 1])->r))
+        bk->best.end--;
+
+    return md2_seq_push(&bk->best, seq);
+}
+
+
+static void md2_window_clear_buckets(md2_ctx_t *ctx) {
+    khiter_t k;
+
+    for (k = kh_begin(ctx->buckets); k != kh_end(ctx->buckets); k++) {
+        if (kh_exist(ctx->buckets, k)) {
+            free(kh_val(ctx->buckets, k).fifo.s);
+            free(kh_val(ctx->buckets, k).best.s);
+        }
+    }
+
+    kh_clear(md2_buckets, ctx->buckets);
+}
+
+
 /* find_duplicate_chains for a complete chain: every duplicate gets the
    original's name in its do tag, and becomes an optical duplicate if it is
-   close to the original or loses to another duplicate close to it.  The
-   pairs check_duplicate_chain compares are those of the same name part
-   within opt_dist of each other in x and y, so a sweep along x does the
-   same work with only the reads within opt_dist of x in memory. */
+   close to the original or loses to another duplicate close to it.
+
+   check_duplicate_chain compares every pair with the same name part within
+   opt_dist in x and y, and marks the loser.  The loser of a pair does not
+   depend on the order of comparison, so the result is: a read is optical if
+   any read close to it beats it.  That is found with a sweep along x over the
+   chain sorted by name part and x, keeping only the reads within opt_dist in
+   x.  Each read is checked against the reads before it when it enters the
+   window and against the reads after it when it leaves, looking only at y
+   buckets near it (whole buckets by their best read). */
 static int md2_chain(md2_ctx_t *ctx, const md2_read_t *root) {
     md_param_t *param = ctx->param;
     const md2_read_t *r;
@@ -2688,11 +2867,7 @@ static int md2_chain(md2_ctx_t *ctx, const md2_read_t *root) {
     if (ext_sort_finish(ctx->chain))
         return -1;
 
-    ctx->win_start = ctx->win_end = 0;
-
     while ((r = ext_sort_next(ctx->chain, &len))) {
-        md2_window_t *w;
-        size_t i;
         int opt = (r->flags & MD2_OPT) != 0;
 
         if (root_ok && (r->flags & MD2_PAIRED) && !(r->flags & MD2_HAS_MS)) {
@@ -2715,8 +2890,8 @@ static int md2_chain(md2_ctx_t *ctx, const md2_read_t *root) {
             opt = 1;
 
         // settle the reads that can no longer be compared with this one
-        while (ctx->win_start < ctx->win_end) {
-            const md2_read_t *f = ctx->win[ctx->win_start].r;
+        while (ctx->win_head < ctx->win_tail) {
+            const md2_read_t *f = md2_win_get(ctx, ctx->win_head)->r;
             int l = md2_tile_len(f);
 
             if (l == md2_tile_len(r) && (l <= 0 || memcmp(f->name + f->t_beg, r->name + r->t_beg, l) == 0)
@@ -2729,63 +2904,26 @@ static int md2_chain(md2_ctx_t *ctx, const md2_read_t *root) {
             }
         }
 
-        if (ctx->win_start == ctx->win_end)
-            ctx->win_start = ctx->win_end = 0;
+        if (!opt && md2_win_outranked(ctx, r))
+            opt = 1;
 
-        for (i = ctx->win_start; i < ctx->win_end; i++) {
-            md2_window_t *o = &ctx->win[i];
-            long ydiff = o->r->y > r->y ? o->r->y - r->y : r->y - o->r->y;
-
-            if ((o->opt && opt) || ydiff > param->opt_dist)
-                continue;
-
-            if (md2_chk_loses(o->r, r)) {
-                opt = 1;
-            } else {
-                o->opt = 1;
-            }
-        }
-
-        if (ctx->win_end == ctx->win_size) {
-            if (ctx->win_start > ctx->win_size / 2) {
-                memmove(ctx->win, ctx->win + ctx->win_start, (ctx->win_end - ctx->win_start) * sizeof(*ctx->win));
-                ctx->win_end -= ctx->win_start;
-                ctx->win_start = 0;
-            } else {
-                size_t new_size = ctx->win_size ? ctx->win_size * 2 : 256;
-                md2_window_t *tmp = realloc(ctx->win, new_size * sizeof(*tmp));
-
-                if (!tmp) {
-                    ret = -1;
-                    break;
-                }
-
-                ctx->win = tmp;
-                ctx->win_size = new_size;
-            }
-        }
-
-        w = &ctx->win[ctx->win_end];
-
-        if (!(w->r = malloc(len))) {
+        if (md2_window_push(ctx, r, len, opt)) {
             ret = -1;
             break;
         }
-
-        memcpy(w->r, r, len);
-        w->opt = opt;
-        ctx->win_end++;
     }
 
-    while (!ret && ctx->win_start < ctx->win_end) {
+    while (!ret && ctx->win_head < ctx->win_tail) {
         if (md2_window_pop(ctx, root))
             ret = -1;
     }
 
  out:
-    while (ctx->win_start < ctx->win_end) {
-        free(ctx->win[ctx->win_start++].r);
+    while (ctx->win_head < ctx->win_tail) {
+        free(md2_win_get(ctx, ctx->win_head++)->r);
     }
+
+    md2_window_clear_buckets(ctx);
 
     if (ext_sort_error(ctx->chain))
         ret = -1;
@@ -3302,6 +3440,12 @@ static int bam_mark_duplicates_two_pass(md_param_t *param, bam_hdr_t *header, ha
     ctx.stats = stat_array;
     ctx.warnings = warnings;
     ctx.check_chain = param->check_chain && (param->tag || param->opt_dist);
+    ctx.bucket_width = param->opt_dist >= 8 ? param->opt_dist / 8 : 1;
+
+    if (!(ctx.buckets = kh_init(md2_buckets))) {
+        print_error("markdup", "error, unable to allocate memory to initialise structures.\n");
+        return 1;
+    }
 
     if (!(ctx.pairs      = ext_sort_init(param->prefix, mem / 4,  md2_read_cmp))
         || !(ctx.singles    = ext_sort_init(param->prefix, mem / 4,  md2_read_cmp))
@@ -3571,6 +3715,8 @@ static int bam_mark_duplicates_two_pass(md_param_t *param, bam_hdr_t *header, ha
     ext_sort_destroy(ctx.dc_events);
     ext_sort_destroy(ctx.dup_names);
     free(ctx.win);
+    md2_window_clear_buckets(&ctx);
+    kh_destroy(md2_buckets, ctx.buckets);
     ks_free(&ctx.buf);
     free(pending);
     bam_destroy1(b);
