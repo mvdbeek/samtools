@@ -103,6 +103,7 @@ typedef struct read_queue_s {
     hts_pos_t pos;
     int dup_checked;
     int read_group;
+    size_t excl_count; // excluded reads following this one in the spill FIFO
 } read_queue_t;
 
 typedef struct {
@@ -1587,6 +1588,26 @@ typedef struct {
     hts_pos_t prev_coord;
 } position_t;
 
+/* Excluded reads (secondary, supplementary, unmapped and possibly QC failed)
+   are never compared or changed, but they have to be written in input order.
+   Once the queue holds MD_SPILL_QUEUE_MIN reads, an excluded read is not
+   queued.  It goes into this FIFO instead, and the excl_count of the queued
+   read before it is incremented, so it can be read back and written straight
+   after that read.  The FIFO is made of two temp files: records are appended
+   to wr and read back from rd.  When rd is used up and more records are
+   needed, wr is closed for writing and becomes rd, and a new wr is opened. */
+
+#ifndef MD_SPILL_QUEUE_MIN
+#define MD_SPILL_QUEUE_MIN 100000
+#endif
+
+typedef struct {
+    tmp_file_t tmp[2];
+    tmp_file_t *wr, *rd;
+    size_t wr_count, rd_count;
+    bam1_t *b;
+} spill_fifo_t;
+
 
 static int populate_read_groups_hash(md_param_t *param, bam_hdr_t *header, hash_collection *hashes) {
     int num_groups = sam_hdr_count_lines(header, "RG");
@@ -1886,8 +1907,95 @@ static int test_for_duplication(md_param_t *param, read_queue_t *in_read,
 }
 
 
+static int write_bam(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp, bam1_t *b) {
+    if (param->supp) {
+        if (tmp_file_write(temp, b)) {
+            print_error("markdup", "error, writing temp output failed on final write.\n");
+            return 1;
+        }
+    } else {
+        if (sam_write1(param->out, header, b) < 0) {
+            print_error("markdup", "error, writing output failed on final write.\n");
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+
+/* Add a record to the spill FIFO (see spill_fifo_t). */
+static int spill_push(md_param_t *param, spill_fifo_t *fifo, bam1_t *b) {
+    if (!fifo->wr) {
+        fifo->wr = (fifo->rd == fifo->tmp) ? fifo->tmp + 1 : fifo->tmp;
+        memset(fifo->wr, 0, sizeof(*fifo->wr));
+
+        if (tmp_file_open_write(fifo->wr, param->prefix, 1)) {
+            print_error("markdup", "error, unable to open tmp file %s.\n", param->prefix);
+            fifo->wr = NULL;
+            return 1;
+        }
+    }
+
+    if (tmp_file_write(fifo->wr, b)) {
+        print_error("markdup", "error, writing spill tmp file failed.\n");
+        return 1;
+    }
+
+    fifo->wr_count++;
+
+    return 0;
+}
+
+
+/* Read the next record from the spill FIFO into fifo->b. */
+static int spill_pop(spill_fifo_t *fifo) {
+    if (fifo->rd_count == 0) {
+        if (fifo->rd) {
+            tmp_file_destroy(fifo->rd);
+            fifo->rd = NULL;
+        }
+
+        if (fifo->wr_count == 0 || tmp_file_end_write(fifo->wr) || tmp_file_begin_read(fifo->wr)) {
+            print_error("markdup", "error, unable to read back spill tmp file.\n");
+            return 1;
+        }
+
+        fifo->rd = fifo->wr;
+        fifo->rd_count = fifo->wr_count;
+        fifo->wr = NULL;
+        fifo->wr_count = 0;
+    }
+
+    if (tmp_file_read(fifo->rd, fifo->b) <= 0) {
+        print_error("markdup", "error, failed to read spill tmp file.\n");
+        return 1;
+    }
+
+    fifo->rd_count--;
+
+    return 0;
+}
+
+
+static void spill_destroy(spill_fifo_t *fifo) {
+    if (fifo->wr) {
+        tmp_file_end_write(fifo->wr);
+        tmp_file_destroy(fifo->wr);
+    }
+
+    if (fifo->rd)
+        tmp_file_destroy(fifo->rd);
+
+    bam_destroy1(fifo->b);
+    fifo->wr = fifo->rd = NULL;
+    fifo->b = NULL;
+}
+
+
+/* Write a read, or with spill set add it to the spill FIFO in its final form. */
 static int write_single_read(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp,
-                                read_queue_t *in_read, stats_block_t *stat_array) {
+                                read_queue_t *in_read, stats_block_t *stat_array, spill_fifo_t *spill) {
 
 
     if (param->dc && !(in_read->b->core.flag & BAM_FDUP)) {
@@ -1899,19 +2007,26 @@ static int write_single_read(md_param_t *param, bam_hdr_t *header, tmp_file_t *t
             return 1;
     }
 
-    if (param->supp) {
-        if (tmp_file_write(temp, in_read->b)) {
-            print_error("markdup", "error, writing temp output failed on final write.\n");
+    if (spill) {
+        if (spill_push(param, spill, in_read->b))
             return 1;
-        }
-    } else {
-        if (sam_write1(param->out, header, in_read->b) < 0) {
-            print_error("markdup", "error, writing output failed on final write.\n");
-            return 1;
-        }
+    } else if (write_bam(param, header, temp, in_read->b)) {
+        return 1;
     }
 
     stat_array[in_read->read_group].writing++;
+
+    return 0;
+}
+
+
+/* Write the excluded reads that were spilled after a queued read. */
+static int write_spilled_reads(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp,
+                                spill_fifo_t *spill, size_t count) {
+    for (; count; count--) {
+        if (spill_pop(spill) || write_bam(param, header, temp, spill->b))
+            return 1;
+    }
 
     return 0;
 }
@@ -1924,7 +2039,7 @@ static int write_single_read(md_param_t *param, bam_hdr_t *header, tmp_file_t *t
 static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp,
         position_t *positions, klist_t(read_queue) *read_buffer,
         hash_collection *hashes, check_list_t *dup_list,
-        stats_block_t *stat_array, warning_t *warnings) {
+        stats_block_t *stat_array, warning_t *warnings, spill_fifo_t *spill) {
     khiter_t k;
     kliter_t(read_queue) *rq;
     read_queue_t *in_read;
@@ -1948,9 +2063,12 @@ static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_fi
         }
 
         if (!param->remove_dups || !(in_read->b->core.flag & BAM_FDUP)) {
-            if (write_single_read(param, header, temp, in_read, stat_array))
+            if (write_single_read(param, header, temp, in_read, stat_array, NULL))
                 return 1;
         }
+
+        if (write_spilled_reads(param, header, temp, spill, in_read->excl_count))
+            return 1;
 
         // remove from hash
         if (in_read->pair_key.single == 0) {
@@ -1976,7 +2094,7 @@ static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_fi
 
 static int write_out_end_of_list(md_param_t *param, bam_hdr_t *header, tmp_file_t *temp,
         klist_t(read_queue) *read_buffer, hash_collection *hashes, check_list_t *dup_list,
-        stats_block_t *stat_array, warning_t *warnings) {
+        stats_block_t *stat_array, warning_t *warnings, spill_fifo_t *spill) {
 
     kliter_t(read_queue) *rq;
     read_queue_t *in_read;
@@ -1995,9 +2113,12 @@ static int write_out_end_of_list(md_param_t *param, bam_hdr_t *header, tmp_file_
             }
 
             if (!param->remove_dups || !(in_read->b->core.flag & BAM_FDUP)) {
-                if (write_single_read(param, header, temp, in_read, stat_array))
+                if (write_single_read(param, header, temp, in_read, stat_array, NULL))
                     return 1;
             }
+
+            if (write_spilled_reads(param, header, temp, spill, in_read->excl_count))
+                return 1;
         }
 
         kl_shift(read_queue, read_buffer, NULL);
@@ -2192,8 +2313,8 @@ static int bam_mark_duplicates(md_param_t *param) {
     klist_t(read_queue) *read_buffer = kl_init(read_queue);
     kliter_t(read_queue) *rq;
     position_t positions = {0, 0};
-    read_queue_t *in_read;
-    int ret;
+    read_queue_t *in_read, *prev_read = NULL;
+    int ret, excluded, spilled = 0;
     stats_block_t *stats, *stat_array = NULL;
     int num_groups = 0;
     warning_t warnings = {0, 0};
@@ -2202,6 +2323,7 @@ static int bam_mark_duplicates(md_param_t *param) {
     int exclude = 0;
     check_list_t dup_list = {NULL, 0, 0};
     hash_collection hashes;
+    spill_fifo_t spill = {0};
 
     hashes.pair_hash    = kh_init(reads);
     hashes.single_hash  = kh_init(reads);
@@ -2209,7 +2331,9 @@ static int bam_mark_duplicates(md_param_t *param) {
     hashes.rg_hash      = kh_init(read_groups);
 
 
-    if (!hashes.pair_hash || !hashes.single_hash || !read_buffer || !hashes.dup_hash || !hashes.rg_hash) {
+    spill.b = bam_init1();
+
+    if (!hashes.pair_hash || !hashes.single_hash || !read_buffer || !hashes.dup_hash || !hashes.rg_hash || !spill.b) {
         print_error("markdup", "error, unable to allocate memory to initialise structures.\n");
         goto fail;
     }
@@ -2309,6 +2433,7 @@ static int bam_mark_duplicates(md_param_t *param) {
         in_read->dup_checked = 0;
         in_read->read_group = 0;
         in_read->dc = 1;
+        in_read->excl_count = 0;
 
         if (param->read_groups) {
             uint8_t *data;
@@ -2351,7 +2476,9 @@ static int bam_mark_duplicates(md_param_t *param) {
         }
 
         // read must not be secondary, supplementary, unmapped or (possibly) failed QC
-        if (!(in_read->b->core.flag & exclude)) {
+        excluded = in_read->b->core.flag & exclude;
+
+        if (!excluded) {
             stats->examined++;
             if (test_for_duplication(param, in_read, &hashes, stats, &warnings))
                 goto fail;
@@ -2363,10 +2490,27 @@ static int bam_mark_duplicates(md_param_t *param) {
         // loop through the stored reads and write out those we
         // no longer need
         if (write_out_of_scope_reads(param, header, &temp, &positions, read_buffer,
-                &hashes, &dup_list, stat_array, &warnings))
+                &hashes, &dup_list, stat_array, &warnings, &spill))
             goto fail;
 
+        /* In a deep queue, spill an excluded read after the previous queued read
+           and reuse its queue entry for the next read.  The queue size includes
+           this read, so prev_read is still queued. */
+        spilled = excluded && read_buffer->size > 1 && read_buffer->size > MD_SPILL_QUEUE_MIN;
+
+        if (spilled) {
+            if (!param->remove_dups || !(in_read->b->core.flag & BAM_FDUP)) {
+                if (write_single_read(param, header, &temp, in_read, stat_array, &spill))
+                    goto fail;
+
+                prev_read->excl_count++;
+            }
+
+            continue;
+        }
+
         // set the next one up for reading
+        prev_read = in_read;
         in_read = kl_pushp(read_queue, read_buffer);
         if (!in_read) {
             print_error("markdup", "error, unable to allocate memory for read in queue.\n");
@@ -2384,9 +2528,21 @@ static int bam_mark_duplicates(md_param_t *param) {
         goto fail;
     }
 
+    if (spilled) {
+        // the last queue entry must be blank, not hold the last spilled read
+        bam_destroy1(in_read->b);
+
+        if ((in_read->b = bam_init1()) == NULL) {
+            print_error("markdup", "error, unable to allocate memory for alignment.\n");
+            goto fail;
+        }
+    }
+
     // write out the end of the list
-    if (write_out_end_of_list(param, header, &temp, read_buffer, &hashes, &dup_list, stat_array, &warnings))
+    if (write_out_end_of_list(param, header, &temp, read_buffer, &hashes, &dup_list, stat_array, &warnings, &spill))
         goto fail;
+
+    spill_destroy(&spill);
 
     if (param->supp) {
         if (write_everything_with_supplementary_reads(param, header, &temp, &hashes, stat_array))
@@ -2442,6 +2598,7 @@ static int bam_mark_duplicates(md_param_t *param) {
     for (rq = kl_begin(read_buffer); rq != kl_end(read_buffer); rq = kl_next(rq))
         bam_destroy1(kl_val(rq).b);
     kl_destroy(read_queue, read_buffer);
+    spill_destroy(&spill);
 
     for (k = kh_begin(hashes.dup_hash); k != kh_end(hashes.dup_hash); ++k) {
         if (kh_exist(hashes.dup_hash, k)) {
