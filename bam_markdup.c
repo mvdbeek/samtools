@@ -79,6 +79,7 @@ typedef struct {
     int dc;
     int move_umi;
     char umi_sep;
+    long max_opt_set;
 } md_param_t;
 
 typedef struct {
@@ -1411,9 +1412,11 @@ static int check_duplicate_chain(md_param_t *param, khash_t(duplicates) *dup_has
 
 
 /* Where there is more than one duplicate go down the list and check for optical duplicates and change
-   do tags (where used) to point to original (non-duplicate) read. */
+   do tags (where used) to point to original (non-duplicate) read.  Checking the duplicates against
+   each other is quadratic in the worst case, so with --max-optical-set it is skipped for larger sets
+   (counted in skipped); the checks against the original still happen. */
 static int find_duplicate_chains(md_param_t *param, read_queue_t *in_read , khash_t(duplicates) *dup_hash, check_list_t *dup_list,
-                                long *warn, stats_block_t *stats) {
+                                long *warn, long *skipped, stats_block_t *stats) {
     int ret = 0;
 
     while (in_read->original) in_read = in_read->original;
@@ -1424,6 +1427,13 @@ static int find_duplicate_chains(md_param_t *param, read_queue_t *in_read , khas
             ret = -1;
         } else { // coordinate decoding error
             ret = 0;
+        }
+    } else if (param->opt_dist && param->max_opt_set && dup_list->length >= param->max_opt_set) {
+        // set (original plus duplicates) too large to check the duplicates against each other
+        if ((*skipped)++ == 0) {
+            print_error("markdup", "warning, duplicate set of %zu reads is larger than --max-optical-set %ld; "
+                        "not checking its duplicates against each other for optical duplicates.\n",
+                        dup_list->length + 1, param->max_opt_set);
         }
     } else {
         // check the rest of the duplicates against each other for optical duplication
@@ -1580,6 +1590,7 @@ typedef struct {
 typedef struct {
     long bc;
     long opt;
+    long opt_set;
 } warning_t;
 
 typedef struct {
@@ -1941,7 +1952,7 @@ static int write_out_of_scope_reads(md_param_t *param, bam_hdr_t *header, tmp_fi
         }
 
         if (param->check_chain && !in_read->dup_checked && (in_read->original || in_read->duplicate)) {
-            if (find_duplicate_chains(param, in_read, hashes->dup_hash, dup_list, &warnings->opt, stat_array)) {
+            if (find_duplicate_chains(param, in_read, hashes->dup_hash, dup_list, &warnings->opt, &warnings->opt_set, stat_array)) {
                 print_error("markdup", "error, duplicate checking failed.\n");
                 return 1;
             }
@@ -1988,7 +1999,7 @@ static int write_out_end_of_list(md_param_t *param, bam_hdr_t *header, tmp_file_
 
         if (bam_get_qname(in_read->b)) { // last entry will be blank
             if (param->check_chain && !in_read->dup_checked && (in_read->original || in_read->duplicate)) {
-                if (find_duplicate_chains(param, in_read, hashes->dup_hash, dup_list, &warnings->opt, stat_array)) {
+                if (find_duplicate_chains(param, in_read, hashes->dup_hash, dup_list, &warnings->opt, &warnings->opt_set, stat_array)) {
                     print_error("markdup", "error, duplicate checking failed.\n");
                     return 1;
                 }
@@ -2196,7 +2207,7 @@ static int bam_mark_duplicates(md_param_t *param) {
     int ret;
     stats_block_t *stats, *stat_array = NULL;
     int num_groups = 0;
-    warning_t warnings = {0, 0};
+    warning_t warnings = {0, 0, 0};
     tmp_file_t temp;
     char *idx_fn = NULL;
     int exclude = 0;
@@ -2413,6 +2424,11 @@ static int bam_mark_duplicates(md_param_t *param) {
         print_error("markdup", "warning, number of failed attempts to get barcodes = %ld\n", warnings.bc);
     }
 
+    if (warnings.opt_set) {
+        print_error("markdup", "warning, number of duplicate sets not fully checked for optical duplicates "
+                    "(--max-optical-set) = %ld\n", warnings.opt_set);
+    }
+
     if (param->do_stats) {
         do_stats(param, header, stat_array, num_groups);
     }
@@ -2475,6 +2491,9 @@ static int markdup_usage(void) {
     fprintf(stderr, "  --json             Output stats in JSON.  Also implies -s\n");
     fprintf(stderr, "  -T PREFIX          Write temporary files to PREFIX.samtools.nnnn.nnnn.tmp.\n");
     fprintf(stderr, "  -d INT             Optical distance (if set, marks with dt tag)\n");
+    fprintf(stderr, "  --max-optical-set INT\n"
+                    "                     Do not check the duplicates of sets larger than INT reads against\n"
+                    "                     each other for optical duplicates (0 = no limit) [0]\n");
     fprintf(stderr, "  -c                 Clear previous duplicate settings and tags.\n");
     fprintf(stderr, "  -m --mode TYPE     Duplicate decision method for paired reads.\n"
                     "                     TYPE = t measure positions based on template start/end (default).\n"
@@ -2516,7 +2535,7 @@ int bam_markdup(int argc, char **argv) {
     char *regex = NULL, *bc_regex = NULL;
     char *regex_order = "txy";
     md_param_t param = {NULL, NULL, NULL, 0, 300, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                        1, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, 0, 0, 0, 0, ':'};
+                        1, NULL, NULL, NULL, NULL, 0, 0, 0, NULL, NULL, 0, 0, 0, 0, ':', 0};
 
     static const struct option lopts[] = {
         SAM_OPT_GLOBAL_OPTIONS('-', 0, 'O', 0, 0, '@'),
@@ -2534,6 +2553,7 @@ int bam_markdup(int argc, char **argv) {
         {"duplicate-count", no_argument, NULL, 1011},
         {"move-umi-to-tag", no_argument, NULL, 1012},
         {"umi-separator", required_argument, NULL, 1013},
+        {"max-optical-set", required_argument, NULL, 1014},
         {NULL, 0, NULL, 0}
     };
 
@@ -2573,6 +2593,7 @@ int bam_markdup(int argc, char **argv) {
             case 1011: param.dc = 1; break;
             case 1012: param.move_umi = 1; break;
             case 1013: param.umi_sep = optarg[0]; break;
+            case 1014: param.max_opt_set = atol(optarg); break;
             default: if (parse_sam_global_opt(c, optarg, lopts, &ga) == 0) break;
             /* else fall-through */
             case '?': return markdup_usage();
@@ -2601,6 +2622,7 @@ int bam_markdup(int argc, char **argv) {
     }
 
     if (param.opt_dist < 0) param.opt_dist = 0;
+    if (param.max_opt_set < 0) param.max_opt_set = 0;
     if (param.max_length < 0) param.max_length = 300;
 
     if (regex) {

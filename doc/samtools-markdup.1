@@ -55,6 +55,8 @@ samtools markdup
 .RB [ --json ]
 .RB [ -d
 .IR distance ]
+.RB [ --max-optical-set
+.IR INT ]
 .RB [ -c ]
 .RB [ -t ]
 .RB [ ---duplicate-count ]
@@ -128,6 +130,16 @@ optical duplicates and \fBdt:Z:LB\fR otherwise.  Calculation of distance depends
 on coordinate data embedded in the read names produced by the Illumina
 sequencing machines.  Optical duplicate detection will not work on non standard
 names without the use of \fB--read-coords\fR.
+.TP
+.BI "--max-optical-set " INT
+With \fB-d\fR, duplicates are compared with their original and, to find
+optical duplicates among themselves, with each other.  The second check grows
+with the square of the number of duplicates and can take hours on very deep
+piles.  For sets of more than \fIINT\fR reads (original plus duplicates), only
+the comparison with the original is made, so some optical duplicates in such
+sets are reported as library duplicates.  A warning reports how many sets were
+affected.  Picard MarkDuplicates has a similar MAX_OPTICAL_DUPLICATE_SET_SIZE
+(default 300000).  Default is 0, no limit.
 .TP
 .B -c
 Clear previous duplicate settings and tags.
